@@ -21,7 +21,7 @@ document can only be read, re-chunked, asked or deleted with the cookie of the b
 uploaded it (the table stores a SHA-256 of the key, not the key). In Supabase mode uploads are
 also stored under that hash (`<owner>/<id>.pdf`), so another browser cannot process someone
 else's upload even if it learns the id. To also keep strangers from using the site at all,
-turn on Vercel **Deployment Protection** or share the URL privately.
+turn on Vercel Deployment Protection (see *Restrict who can use the site* below).
 
 How persistence works: chunks and the search index are never stored. They are rebuilt from the
 stored page text and chunk settings, so the table holds one small row per document. Before serving
@@ -113,6 +113,75 @@ reports the provider and model name, not the key. Mark keys as **Sensitive** in 
 After changing a variable, redeploy (**Deployments → … → Redeploy**); running instances keep
 the old values.
 
+## Restrict who can use the site (Vercel Deployment Protection)
+
+Document privacy (each document is readable only from the browser that uploaded it) does not stop
+strangers from using the site: anyone with the URL can upload PDFs and ask questions, which uses
+your LLM key and Supabase quota. Vercel Deployment Protection puts a sign-in in front of the whole
+deployment, pages and `/api/*` alike. The app needs no change: the browser's API calls go to the
+same site, so they carry Vercel's access cookie.
+
+| Method | Plans | What visitors do |
+|---|---|---|
+| **Vercel Authentication** | all, including Hobby (no extra cost) | Log in with a Vercel account that has access. Others can click to request access. |
+| **Password Protection** | Pro ($20 per month per project) and Enterprise | Enter one shared password. No Vercel account needed. |
+| Trusted IPs | Enterprise | Only listed IP ranges get in. |
+
+### Hobby: Vercel Authentication
+
+1. Project → **Settings → Deployment Protection**.
+2. Turn on **Vercel Authentication** and choose **All Deployments**. The default, **Standard
+   Protection**, protects preview URLs but leaves your production domain public, which is the
+   one you want to protect.
+3. **Save**, then open the production URL in a private window: you should see Vercel's login
+   page instead of the app.
+4. Give people access:
+   - People in your Vercel team have access automatically.
+   - Anyone else logs in with a (free) Vercel account and clicks **Request Access**. You approve
+     the request from the notification or the dashboard. Hobby allows **one external user** per
+     account.
+   - Someone without a Vercel account: create a **Shareable Link** (same settings page). Anyone
+     who has the link gets in, so treat it like a password. Hobby allows one link.
+
+### Pro: Password Protection
+
+Same page: turn on **Password Protection**, choose **All Deployments**, enter a password and
+**Save**. Visitors enter it once per deployment URL and then get a cookie. Share the password
+privately, and change it if it leaks.
+
+### Check the daily cleanup cron
+
+The Vercel docs do not say whether cron jobs get through Deployment Protection when it covers
+production (with **Standard Protection** the production domain stays public, so cron is
+unaffected). After enabling **All Deployments**:
+
+1. Project → **Settings → Cron Jobs** → **Run** next to `/api/maintenance/cleanup`.
+2. Open the function logs. A request that reached the app shows `200` and `{"deleted": N}` (or
+   `401` / `503` from the app itself if `CRON_SECRET` is wrong or missing). If nothing reaches the
+   function, protection blocked it.
+
+If it is blocked, nothing breaks: expired documents are still refused on every request, they just
+stay in Supabase until cleaned up. To clean up by hand (or from any scheduler), create a secret
+under **Settings → Deployment Protection → Protection Bypass for Automation** and send it along
+with the cron secret:
+
+```bash
+curl -H "x-vercel-protection-bypass: <bypass secret>" \
+     -H "Authorization: Bearer <CRON_SECRET>" \
+     https://<your-app>.vercel.app/api/maintenance/cleanup
+```
+
+The bypass secret skips the protection entirely: store it like an API key and never put it in
+the frontend or in a URL you share.
+
+### Testing a protected deployment
+
+`curl` and scripts get Vercel's login page (or a `401`) unless they send the bypass header above.
+For a browser session, open the site once with
+`?x-vercel-protection-bypass=<bypass secret>&x-vercel-set-bypass-cookie=true`: Vercel sets a
+cookie and later requests, including the app's API calls, get through. The same URL can be passed
+to `tests/e2e_browser.py` as its base URL (not tried against a protected deployment yet).
+
 ## Running the checks before you deploy
 
 ```bash
@@ -147,6 +216,9 @@ mount (on Vercel a route declared after the mount loses to the CDN copy), and th
 | *"Storage rejected the upload (401)"* or *(400)* | Set `SUPABASE_PUBLISHABLE_KEY`; check the bucket exists, is named like `SUPABASE_BUCKET` and allows `application/pdf`. |
 | `503` *"Document storage is unavailable"* | The function could not reach Supabase or was refused: check `SUPABASE_URL`, the secret key, that the **latest** `schema.sql` ran (a missing `owner_hash` column fails every upload), and the function logs. Paused Free projects must be resumed in the Supabase dashboard. |
 | Cron shows `401` / `503` | `CRON_SECRET` missing or different from the value Vercel sends. Set it and redeploy. |
+| Visitors see a Vercel login page | Deployment Protection is on (intended). Approve their access request, share a Shareable Link, or switch the scope back to **Standard Protection** to make production public. |
+| Production is still public after enabling protection | The scope is **Standard Protection**, which skips production domains. Choose **All Deployments**. |
+| Cleanup cron never reaches the function | Deployment Protection may block it; see *Check the daily cleanup cron* above. |
 | Toast *"Embedding fallback"* | `EMBEDDING_PROVIDER=local` could not load the model. Set `EMBEDDING_PROVIDER=tfidf` (or `openai`). |
 | Answers are verbatim quotes, engine panel says *Extractive mode* | No LLM key is set, or the deployment predates it. Add `ANTHROPIC_API_KEY` and redeploy. |
 | `502` *"The language model request failed"* | Wrong key, model ID or quota. Check the function logs (**Deployments → … → Logs**). |
