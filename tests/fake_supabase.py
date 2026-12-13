@@ -26,7 +26,8 @@ class FakeSupabase:
         self.tokens: dict[str, str] = {}
         self.requests: list[tuple[str, str]] = []
         self.fail = False  # simulate an outage
-        self._lock = threading.Lock()
+        self.public = False  # bucket visibility (for the setup checker)
+        self._lock = threading.RLock()
 
     # --- transport for the server-side client ----------------------------------------
     def transport(self) -> httpx.MockTransport:
@@ -37,6 +38,10 @@ class FakeSupabase:
             self.requests.append((request.method, request.url.path))
             if self.fail:
                 return httpx.Response(500, json={"message": "down"})
+            path = unquote(request.url.path)
+            sign = f"/storage/v1/object/upload/sign/{self.bucket}/"
+            if path.startswith(sign) and request.method in ("OPTIONS", "PUT"):
+                return self._browser(request)  # browsers use the signed token, not a key
             if request.headers.get("apikey") != SECRET:
                 return httpx.Response(401, json={"message": "Invalid API key"})
             if "authorization" in request.headers:  # sb_secret keys must not be sent as Bearer
@@ -48,8 +53,20 @@ class FakeSupabase:
                 return self._rest(request)
             return httpx.Response(404)
 
+    def _browser(self, request):
+        cors = {"access-control-allow-origin": "*", "access-control-allow-methods": "PUT, OPTIONS",
+                "access-control-allow-headers": "*"}
+        if request.method == "OPTIONS":
+            return httpx.Response(200, headers=cors)
+        status, body = self.browser_upload(str(request.url), dict(request.headers), request.read())
+        return httpx.Response(status, content=body.encode(), headers=cors)
+
     # --- storage -------------------------------------------------------------------------
     def _storage(self, request, path):
+        if request.method == "GET" and path == f"/bucket/{self.bucket}":
+            return httpx.Response(200, json={"id": self.bucket, "name": self.bucket, "public": self.public,
+                                             "file_size_limit": self.limit,
+                                             "allowed_mime_types": ["application/pdf"]})
         sign = f"/object/upload/sign/{self.bucket}/"
         if request.method == "POST" and path.startswith(sign):
             name = path[len(sign):]
@@ -120,6 +137,11 @@ class FakeSupabase:
         params = parse_qs(request.url.query.decode())
         want_rows = "return=representation" in request.headers.get("prefer", "")
         if request.method == "GET":
+            fields = params.get("select", ["*"])[0]
+            known = {"id", "owner_hash", "filename", "size_bytes", "storage_path", "page_count", "empty_pages",
+                     "pages", "chunk_size", "chunk_overlap", "version", "created_at", "expires_at", "*"}
+            if any(f not in known for f in fields.split(",")):
+                return httpx.Response(400, json={"code": "42703", "message": f"column does not exist: {fields}"})
             rows = [self._select(r, params) for r in self.rows.values() if self._match(r, params)]
             return httpx.Response(200, json=rows[: int(params.get("limit", [10**6])[0])])
         if request.method == "POST":

@@ -34,7 +34,8 @@ def test_vercel_json_targets_the_fastapi_entrypoint():
 
 def test_bundle_excludes_tests_but_keeps_the_app():
     for path in ["tests/test_scenarios.py", "tests/fixtures/large.pdf", "sample/northwind-solar-handbook.pdf",
-                 ".venv/lib/x.py", "app/__pycache__/main.cpython-312.pyc", "requirements-dev.txt"]:
+                 ".venv/lib/x.py", "app/__pycache__/main.cpython-312.pyc", "requirements-dev.txt",
+                 "tools/check_supabase.py"]:
         assert _excluded(path), path
     for path in ["app/main.py", "app/lexical.py", "static/index.html", "static/app.js",
                  "static/styles.css", "requirements.txt"]:
