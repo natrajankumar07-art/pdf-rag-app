@@ -181,3 +181,60 @@ def test_platform_413_shows_readable_message(page):
     page.set_input_files("#file-input", str(FIXTURES / "handbook.pdf"))
     expect(page.locator(".toast.error")).to_contain_text("larger than the server accepts")
     expect(page.locator("#workspace")).to_be_hidden()
+
+
+def _route_storage(page, fake):
+    """Send the browser's upload to the signed URL to the fake Supabase Storage."""
+    from tests.fake_supabase import URL
+
+    cors = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "PUT, OPTIONS",
+            "Access-Control-Allow-Headers": "*"}
+
+    def handle(route, request):
+        if request.method == "OPTIONS":
+            route.fulfill(status=200, headers=cors)
+            return
+        status, body = fake.browser_upload(request.url, request.headers, request.post_data_buffer or b"")
+        route.fulfill(status=status, body=body, headers={**cors, "Content-Type": "application/json"})
+
+    page.route(f"{URL}/storage/v1/object/upload/sign/**", handle)
+
+
+def test_direct_upload_to_supabase_in_browser(page, monkeypatch):
+    """Persistent mode: the PDF goes straight to Storage, then survives an instance change."""
+    import app.main as main
+    from tests.fake_supabase import FakeSupabase
+    from tests.test_supabase_store import new_instance
+
+    expect = sync_api.expect
+    fake = FakeSupabase()
+    monkeypatch.setattr(main, "store", new_instance(fake))
+    _route_storage(page, fake)
+    page.reload()
+    expect(page.locator("#engine")).to_contain_text("Extractive mode")
+
+    page.set_input_files("#file-input", str(FIXTURES / "cv.pdf"))
+    expect(page.locator("#workspace")).to_be_visible(timeout=20000)
+    (doc_id,) = fake.rows
+    assert f"{doc_id}.pdf" in fake.objects
+
+    monkeypatch.setattr(main, "store", new_instance(fake))  # next request lands on a cold instance
+    page.fill("#question", "Tell me about Schneider Electric")
+    page.keyboard.press("Enter")
+    expect(page.locator(".qa").first.locator(".qa-answer")).to_contain_text("EcoStruxure", timeout=20000)
+    assert page.errors == []
+
+
+def test_direct_upload_over_bucket_limit_in_browser(page, monkeypatch):
+    import app.main as main
+    from tests.fake_supabase import FakeSupabase
+    from tests.test_supabase_store import new_instance
+
+    fake = FakeSupabase(file_size_limit=1000)
+    monkeypatch.setattr(main, "store", new_instance(fake))
+    _route_storage(page, fake)
+    page.reload()
+    sync_api.expect(page.locator("#engine")).to_contain_text("Extractive mode")
+    page.set_input_files("#file-input", str(FIXTURES / "handbook.pdf"))
+    sync_api.expect(page.locator(".toast.error")).to_contain_text("larger than the storage limit")
+    assert fake.rows == {} and fake.objects == {}

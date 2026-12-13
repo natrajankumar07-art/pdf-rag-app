@@ -29,7 +29,7 @@ On the first start, the local embedding model (BAAI/bge-small-en-v1.5, about 70 
 
 **No API key?** The app still works in **extractive mode**: instead of generating text, it answers with verbatim passages from the document (sentences, bullet points, or a whole section when the question names a heading such as a company on a CV), under a strict rule: every key term of the question, or a listed synonym, must appear in the document. Add `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` (locally in `.env`, on a host such as Vercel as a server-side environment variable) to get complete natural-language answers; their citations are still verified against the document.
 
-**Deploying to Vercel:** see [DEPLOYMENT.md](DEPLOYMENT.md) for the configuration, environment variables and the two platform limits that matter (4.5 MB uploads, no memory shared between instances).
+**Deploying to Vercel:** see [DEPLOYMENT.md](DEPLOYMENT.md) for the configuration, environment variables and persistent storage with Supabase (documents survive restarts, uploads up to 50 MB).
 
 ## How it works
 
@@ -142,4 +142,4 @@ Also covered: a 300-page PDF, randomised property tests for the chunker, the Ant
 - **Scanned PDFs** are detected and rejected with a clear message. OCR is not built in; run `ocrmypdf` first. Pages without text inside an otherwise text-based PDF are skipped and listed in the UI.
 - **Extractive mode** (no API key) is conservative. It never answers without support. It understands word forms and the synonym list in `app/lexical.py`, but not meaning in general, so a question worded very differently from the document can still return the error. Use an LLM key for natural-language answers.
 - **Thresholds** depend on the embedding model. The defaults were calibrated on the test documents. Run `python -m tests.retrieval_cases` and tune `MIN_SIMILARITY` / `MIN_LEXICAL_COVERAGE` on your own documents.
-- In-memory storage only, with a single process and no authentication. Put it behind your own auth before exposing it beyond localhost.
+- Storage is in memory unless Supabase is configured (see [DEPLOYMENT.md](DEPLOYMENT.md)): then PDFs and their text persist for `DOCUMENT_TTL_HOURS` and are shared by all instances. There is no user authentication: anyone who has a document's random 32-character id can read it until it expires. Put the app behind your own auth before sharing it widely.

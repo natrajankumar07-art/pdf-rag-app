@@ -121,3 +121,21 @@ def test_empty_upload_limit_uses_the_default(monkeypatch):
     assert Settings().max_upload_mb == 50
     monkeypatch.setenv("VERCEL", "1")
     assert Settings().max_upload_mb == VERCEL_MAX_UPLOAD_MB
+
+
+def test_daily_cleanup_cron_targets_a_protected_route(client, monkeypatch):
+    (cron,) = VERCEL_JSON["crons"]
+    assert cron["path"] == "/api/maintenance/cleanup"
+    assert len(cron["schedule"].split()) == 5 and cron["schedule"].split()[2:] == ["*", "*", "*"]  # daily
+    paths = [getattr(r, "path", "") for r in app.routes]
+    assert cron["path"] in paths[:-1]  # declared before the static mount
+    from app.main import settings
+
+    monkeypatch.setattr(settings, "cron_secret", "x" * 32)
+    assert client.get(cron["path"]).status_code == 401
+
+
+def test_schema_locks_down_table_and_bucket():
+    sql = (ROOT / "supabase/schema.sql").read_text().lower()
+    assert "enable row level security" in sql and "create policy" not in sql
+    assert "'documents', 'documents', false" in sql and "application/pdf" in sql

@@ -19,6 +19,14 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+def _int_or_none(name: str) -> int | None:
+    raw = os.getenv(name, "").strip()
+    try:
+        return int(raw) if raw else None
+    except ValueError:
+        return None
+
+
 def _float(name: str, default: float) -> float | None:
     raw = os.getenv(name)
     if raw is None or raw.strip() == "":
@@ -86,15 +94,43 @@ class Settings:
     min_similarity: float | None = field(default_factory=lambda: _float("MIN_SIMILARITY", None))
     min_lexical_coverage: float | None = field(default_factory=lambda: _float("MIN_LEXICAL_COVERAGE", None))
 
-    # Upload limits
-    # Vercel Functions reject request bodies over 4.5 MB before the app sees them, so
-    # on Vercel the default is 4 MB: the UI then refuses bigger files with a clear
-    # message instead of a bare 413. MAX_UPLOAD_MB still overrides it.
-    max_upload_mb: int = field(
-        default_factory=lambda: _int("MAX_UPLOAD_MB", VERCEL_MAX_UPLOAD_MB if os.getenv("VERCEL") else 50)
+    # Storage: "auto" uses Supabase when SUPABASE_URL and a secret key are set.
+    storage_backend: str = field(default_factory=lambda: os.getenv("STORAGE_BACKEND", "auto").strip().lower())
+    supabase_url: str = field(default_factory=lambda: os.getenv("SUPABASE_URL", "").strip())
+    # New projects: an sb_secret_... key. Older projects: the service_role key.
+    supabase_secret_key: str = field(
+        default_factory=lambda: (os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
     )
+    # Optional public key (sb_publishable_... or anon). Only sent by the browser as
+    # `apikey` with direct uploads; never needed for anything else.
+    supabase_publishable_key: str = field(
+        default_factory=lambda: (os.getenv("SUPABASE_PUBLISHABLE_KEY") or os.getenv("SUPABASE_ANON_KEY") or "").strip()
+    )
+    supabase_bucket: str = field(default_factory=lambda: os.getenv("SUPABASE_BUCKET", "documents").strip())
+    document_ttl_hours: float = field(default_factory=lambda: _float("DOCUMENT_TTL_HOURS", 24.0))
+    cron_secret: str = field(default_factory=lambda: os.getenv("CRON_SECRET", ""))
+
+    # Upload limits. Leave MAX_UPLOAD_MB unset for the default:
+    # * 50 MB locally, and with Supabase (browsers upload straight to Storage);
+    # * 4 MB on Vercel without Supabase: Vercel Functions reject request bodies over
+    #   4.5 MB before the app sees them, so the UI refuses bigger files up front.
+    max_upload_mb: int | None = field(default_factory=lambda: _int_or_none("MAX_UPLOAD_MB"))
     max_pages: int = field(default_factory=lambda: _int("MAX_PAGES", 2000))
     max_documents: int = field(default_factory=lambda: _int("MAX_DOCUMENTS", 10))
+
+    def __post_init__(self) -> None:
+        if self.max_upload_mb is None:
+            small = os.getenv("VERCEL") and not self.use_supabase
+            self.max_upload_mb = VERCEL_MAX_UPLOAD_MB if small else 50
+
+    @property
+    def use_supabase(self) -> bool:
+        if self.storage_backend == "memory":
+            return False
+        configured = bool(self.supabase_url and self.supabase_secret_key)
+        if self.storage_backend == "supabase" and not configured:
+            raise RuntimeError("STORAGE_BACKEND=supabase needs SUPABASE_URL and SUPABASE_SECRET_KEY.")
+        return configured
 
     def threshold_for(self, provider: str) -> float:
         if self.min_similarity is not None:

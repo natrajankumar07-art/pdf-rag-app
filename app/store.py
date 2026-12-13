@@ -1,4 +1,14 @@
-"""In-memory document store (bounded LRU). Restarting the server clears it."""
+"""Document stores.
+
+``DocumentStore`` keeps documents in process memory (bounded LRU): the default for
+local use and tests. ``app.supabase_store.SupabaseStore`` extends it so documents
+survive restarts and are shared by every serverless instance; the in-memory LRU is
+then only a per-instance cache.
+
+Only the extracted page text and the chunk settings define a document: chunks and
+the search index are rebuilt from them deterministically (milliseconds for the
+lexical index), so nothing derived needs to be stored.
+"""
 from __future__ import annotations
 
 import threading
@@ -35,15 +45,19 @@ class Document:
     def embedding_provider(self) -> str:
         return getattr(self.embedder, "name", "unknown")
 
-    def rechunk(self, chunk_size: int, chunk_overlap: int) -> None:
-        """Split + embed outside the read lock, then swap atomically."""
+    def rechunk(self, chunk_size: int, chunk_overlap: int, version: int | None = None) -> None:
+        """Split + embed outside the read lock, then swap atomically.
+
+        ``version`` is the stored version when a persistent store dictates it;
+        otherwise the local counter is incremented.
+        """
         with self.rebuild_lock:
             chunks = split_text(self.extracted.pages, chunk_size, chunk_overlap)
             index = VectorIndex(self.embedder, [c.text for c in chunks])
             with self.lock:
                 self.chunks, self.index = chunks, index
                 self.chunk_size, self.chunk_overlap = chunk_size, chunk_overlap
-                self.version += 1
+                self.version = self.version + 1 if version is None else version
 
     def info(self) -> dict:
         return {
@@ -69,27 +83,60 @@ class Document:
             }
 
 
+def new_document_id() -> str:
+    return uuid.uuid4().hex  # 128 random bits: the id is the only key to a document
+
+
 class DocumentStore:
-    def __init__(self, max_documents: int) -> None:
+    """In-memory store. Restarting the process clears it."""
+
+    mode = "memory"
+    direct_upload = False
+
+    def __init__(self, max_documents: int, embedder=None) -> None:
         self._docs: OrderedDict[str, Document] = OrderedDict()
         self._lock = threading.Lock()
         self._max = max_documents
+        self.embedder = embedder
 
-    def add(self, **kwargs) -> Document:
-        doc = Document(id=uuid.uuid4().hex[:12], **kwargs)
+    # --- cache helpers -------------------------------------------------------------
+    def _remember(self, doc: Document) -> None:
         with self._lock:
             self._docs[doc.id] = doc
+            self._docs.move_to_end(doc.id)
             while len(self._docs) > self._max:
                 self._docs.popitem(last=False)
-        return doc
 
-    def get(self, doc_id: str) -> Document | None:
+    def _cached(self, doc_id: str) -> Document | None:
         with self._lock:
             doc = self._docs.get(doc_id)
             if doc:
                 self._docs.move_to_end(doc_id)
             return doc
 
-    def delete(self, doc_id: str) -> bool:
+    def _forget(self, doc_id: str) -> bool:
         with self._lock:
             return self._docs.pop(doc_id, None) is not None
+
+    # --- public API ------------------------------------------------------------------
+    def create(self, *, filename: str, size_bytes: int, extracted: ExtractedPDF, chunk_size: int,
+               chunk_overlap: int, doc_id: str | None = None, storage_path: str | None = None) -> Document:
+        """Index a newly extracted PDF and store it. Raises if indexing fails."""
+        doc = Document(id=doc_id or new_document_id(), filename=filename, size_bytes=size_bytes,
+                       extracted=extracted, embedder=self.embedder)
+        doc.rechunk(chunk_size, chunk_overlap)
+        self._remember(doc)
+        return doc
+
+    def get(self, doc_id: str) -> Document | None:
+        return self._cached(doc_id)
+
+    def rechunk(self, doc: Document, chunk_size: int, chunk_overlap: int) -> Document:
+        doc.rechunk(chunk_size, chunk_overlap)
+        return doc
+
+    def delete(self, doc_id: str) -> bool:
+        return self._forget(doc_id)
+
+    def cleanup_expired(self) -> int:
+        return 0  # memory documents disappear with the process

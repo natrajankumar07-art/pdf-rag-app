@@ -147,6 +147,8 @@
     setStatus("busy", `Uploading ${file.name}…`);
     showProgress("Uploading…", 0);
 
+    if (state.config?.upload === "direct") { directUpload(file, settings); return; }
+
     const form = new FormData();
     form.append("file", file);
     form.append("chunk_size", settings.size);
@@ -165,6 +167,49 @@
       // A 413 without our JSON comes from the hosting platform (e.g. Vercel's 4.5 MB request limit).
       else if (xhr.status === 413) finishUpload(new Error("This PDF is larger than the server accepts. Try a smaller file."));
       else finishUpload(new Error(`Upload failed (${xhr.status})`));
+    };
+    xhr.send(form);
+  }
+
+  // Persistent storage (Supabase): 1) get a signed URL, 2) upload the PDF straight to
+  // Storage (no server request-size limit), 3) let the server extract and index it.
+  async function directUpload(file, settings) {
+    let ticket;
+    try {
+      ticket = await api("/api/uploads", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: file.name, size_bytes: file.size }),
+      });
+    } catch (e) { finishUpload(e); return; }
+
+    const form = new FormData();
+    form.append("cacheControl", "3600");
+    // Same layout as supabase-js uploadToSignedUrl. The bucket only accepts
+    // application/pdf, and some systems report an empty type for PDFs.
+    form.append("", new File([file], file.name, { type: "application/pdf" }));
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", ticket.upload_url);
+    for (const [k, v] of Object.entries(ticket.headers || {})) xhr.setRequestHeader(k, v);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) showProgress("Uploading…", (e.loaded / e.total) * 100); };
+    xhr.onerror = () => finishUpload(new Error("Network error while uploading the file to storage."));
+    xhr.onload = async () => {
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const tooBig = xhr.status === 413 || /too large|exceeded the maximum/i.test(xhr.responseText || "");
+        finishUpload(new Error(tooBig ? "This PDF is larger than the storage limit. Try a smaller file."
+                                      : `Storage rejected the upload (${xhr.status}).`));
+        return;
+      }
+      showProgress("Extracting text and building the index…", null);
+      setStatus("busy", "Extracting text and indexing…");
+      try {
+        const body = await api(`/api/documents/${ticket.document_id}/process`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filename: file.name, chunk_size: settings.size, chunk_overlap: settings.overlap }),
+        });
+        finishUpload(null, body);
+      } catch (e) { finishUpload(e); }
     };
     xhr.send(form);
   }
