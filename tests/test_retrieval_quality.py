@@ -225,3 +225,13 @@ def test_system_prompt_asks_for_complete_natural_answers():
 
     assert "complete, well-organised answer in natural language" in SYSTEM_PROMPT
     assert "only the quotes must be verbatim" in SYSTEM_PROMPT
+
+
+def test_precise_question_gets_the_sentence_not_the_whole_section(client):
+    """Found while checking production: a specific question also returned the
+    surrounding "Billing, Refunds and Support" section."""
+    doc = upload(client).json()
+    res = ask(client, doc, "How many days do customers have to cancel for a full refund?")
+    assert res["answer"] == ("Customers may cancel within 45 days of signing the contract for a full "
+                             "refund of the deposit.")
+    assert len(res["citations"]) == 1 and res["citations"][0]["pages"] == [4]

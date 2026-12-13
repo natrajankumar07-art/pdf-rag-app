@@ -353,10 +353,15 @@ def _extractive_answer(passed, query: Query, lexical, retrieved, doc_pages, all_
     full = sorted((b for b in blocks if b.covered == need), key=key)
     if full:
         chosen = [full[0]]
+        # Extra passages only when they answer the whole question on their own first
+        # line (another dashboard, another mention of the company). A section that
+        # covers the question only together with its body is context, not an answer:
+        # it would bury a precise sentence under the rest of the section.
         for b in full[1:]:
             if len(chosen) >= MAX_BLOCKS:
                 break
-            chosen.append(b)
+            if b.lead_cover == len(required):
+                chosen.append(b)
     else:
         # Combine passages from one chunk to cover the question (e.g. a sentence
         # naming the product and the next one giving the figure).
