@@ -29,6 +29,8 @@ On the first start, the local embedding model (BAAI/bge-small-en-v1.5, about 70 
 
 **No API key?** The app still works in **extractive mode**: instead of generating text, it answers with verbatim passages from the document (sentences, bullet points, or a whole section when the question names a heading such as a company on a CV), under a strict rule: every key term of the question, or a listed synonym, must appear in the document. Add `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` (locally in `.env`, on a host such as Vercel as a server-side environment variable) to get complete natural-language answers; their citations are still verified against the document.
 
+**Deploying to Vercel:** see [DEPLOYMENT.md](DEPLOYMENT.md) for the configuration, environment variables and the two platform limits that matter (4.5 MB uploads, no memory shared between instances).
+
 ## How it works
 
 ```

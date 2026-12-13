@@ -161,7 +161,10 @@
     xhr.onload = () => {
       const body = xhr.response || {};
       if (xhr.status >= 200 && xhr.status < 300) finishUpload(null, body);
-      else finishUpload(new Error(typeof body.detail === "string" ? body.detail : `Upload failed (${xhr.status})`));
+      else if (typeof body.detail === "string") finishUpload(new Error(body.detail));
+      // A 413 without our JSON comes from the hosting platform (e.g. Vercel's 4.5 MB request limit).
+      else if (xhr.status === 413) finishUpload(new Error("This PDF is larger than the server accepts. Try a smaller file."));
+      else finishUpload(new Error(`Upload failed (${xhr.status})`));
     };
     xhr.send(form);
   }

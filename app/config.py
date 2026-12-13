@@ -41,6 +41,8 @@ INSUFFICIENT_INFO_ERROR = (
     "ERROR: The uploaded document does not contain sufficient information to answer this question."
 )
 
+VERCEL_MAX_UPLOAD_MB = 4  # Vercel's request body limit is 4.5 MB, multipart overhead included
+
 # Default minimum cosine similarity per embedding provider. Different models put
 # scores on different scales, so one number cannot fit all of them.
 DEFAULT_THRESHOLDS = {
@@ -85,7 +87,12 @@ class Settings:
     min_lexical_coverage: float | None = field(default_factory=lambda: _float("MIN_LEXICAL_COVERAGE", None))
 
     # Upload limits
-    max_upload_mb: int = field(default_factory=lambda: _int("MAX_UPLOAD_MB", 50))
+    # Vercel Functions reject request bodies over 4.5 MB before the app sees them, so
+    # on Vercel the default is 4 MB: the UI then refuses bigger files with a clear
+    # message instead of a bare 413. MAX_UPLOAD_MB still overrides it.
+    max_upload_mb: int = field(
+        default_factory=lambda: _int("MAX_UPLOAD_MB", VERCEL_MAX_UPLOAD_MB if os.getenv("VERCEL") else 50)
+    )
     max_pages: int = field(default_factory=lambda: _int("MAX_PAGES", 2000))
     max_documents: int = field(default_factory=lambda: _int("MAX_DOCUMENTS", 10))
 

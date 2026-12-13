@@ -1,0 +1,7 @@
+# Never upload local secrets or environments with `vercel deploy`.
+# (Git-based deployments only use committed files; .env is gitignored.)
+.env
+.env.*
+.venv/
+__pycache__/
+.pytest_cache/

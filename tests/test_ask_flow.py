@@ -171,3 +171,13 @@ def test_cv_company_question_in_browser(page):
     page.click("#ask-btn")
     expect(page.locator(".qa").first.locator(".qa-error")).to_have_text(ERR, timeout=20000)
     assert page.errors == []
+
+
+def test_platform_413_shows_readable_message(page):
+    """Vercel answers bodies over 4.5 MB with a plain 413 before the app runs."""
+    expect = sync_api.expect
+    page.route("**/api/documents", lambda route: route.fulfill(
+        status=413, body="Request Entity Too Large", content_type="text/plain"))
+    page.set_input_files("#file-input", str(FIXTURES / "handbook.pdf"))
+    expect(page.locator(".toast.error")).to_contain_text("larger than the server accepts")
+    expect(page.locator("#workspace")).to_be_hidden()
