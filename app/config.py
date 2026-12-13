@@ -81,7 +81,15 @@ class Settings:
     llm_timeout_s: int = field(default_factory=lambda: _int("LLM_TIMEOUT_SECONDS", 60))
 
     # Embeddings
-    embedding_provider: str = field(default_factory=lambda: os.getenv("EMBEDDING_PROVIDER", "local").lower())
+    # Vercel functions should use the built-in lexical retriever by default:
+    # downloading and loading the local ONNX model is unreliable in serverless
+    # cold starts. Local development keeps the stronger local model by default.
+    # An explicit EMBEDDING_PROVIDER value always takes precedence.
+    embedding_provider: str = field(
+        default_factory=lambda: os.getenv(
+            "EMBEDDING_PROVIDER", "tfidf" if os.getenv("VERCEL") else "local"
+        ).lower()
+    )
     local_embedding_model: str = field(
         default_factory=lambda: os.getenv("LOCAL_EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
     )
@@ -112,7 +120,7 @@ class Settings:
 
     # Upload limits. Leave MAX_UPLOAD_MB unset for the default:
     # * 50 MB locally, and with Supabase (browsers upload straight to Storage);
-    # * 4 MB on Vercel without Supabase: Vercel Functions reject request bodies over
+    # * 4 MB on Vercel without Supabase: Vercel rejects request bodies over
     #   4.5 MB before the app sees them, so the UI refuses bigger files up front.
     max_upload_mb: int | None = field(default_factory=lambda: _int_or_none("MAX_UPLOAD_MB"))
     max_pages: int = field(default_factory=lambda: _int("MAX_PAGES", 2000))
