@@ -235,3 +235,32 @@ def test_precise_question_gets_the_sentence_not_the_whole_section(client):
     assert res["answer"] == ("Customers may cancel within 45 days of signing the contract for a full "
                              "refund of the deposit.")
     assert len(res["citations"]) == 1 and res["citations"][0]["pages"] == [4]
+
+
+def test_two_topic_question_answers_each_topic_with_citations(client):
+    """ "Key responsibilities and achievements" used to return the error: no single
+    passage covers both topics. Each topic is now answered from its own section."""
+    doc = upload(client, "cv.pdf", size=300, overlap=75).json()
+    res = ask(client, doc, "What are the key responsibilities and achievements mentioned in this document?")
+    assert res["status"] == "answered", res["reason"]
+    assert "EcoStruxure" in res["answer"] and "Innovation Award" in res["answer"]
+    assert {p for c in res["citations"] for p in c["pages"]} == {1, 2}
+    for c in res["citations"]:  # every line is quoted verbatim from its chunk
+        assert c["quote"] in next(r["text"] for r in res["retrieved"] if r["chunk_id"] == c["chunk_id"])
+    assert "answered separately" in res["reason"]
+
+
+def test_two_topic_question_with_one_missing_topic_is_refused(client):
+    doc = upload(client, "cv.pdf").json()
+    res = ask(client, doc, "Tell me about his projects and salary")
+    assert res["status"] == "insufficient" and res["answer"] == ERR
+    assert "salary" in res["reason"] and res["citations"] == []
+
+
+def test_framing_words_and_qualifiers_are_not_required():
+    q = parse_query("Share about the key projects")
+    assert [c.word for c in q.required] == ["projects"]
+    q = parse_query("What are his key responsibilities?")
+    assert [c.word for c in q.required] == ["responsibilities"]
+    assert len(parse_query("responsibilities and achievements").parts) == 2
+    assert parse_query("Tell me about Schneider Electric").parts == []

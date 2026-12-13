@@ -170,7 +170,10 @@ def answer_question(doc: Document, question: str, settings: Settings, llm) -> An
         ))
 
     if llm is None:
-        return done(_extractive_answer(passed, query, index.lexical, retrieved, doc_pages, chunks))
+        ans = _extractive_answer(passed, query, index.lexical, retrieved, doc_pages, chunks)
+        if ans.status != "answered" and query.parts:
+            ans = _answer_parts(passed, query, index.lexical, retrieved, doc_pages, chunks, ans)
+        return done(ans)
     return done(_llm_answer(question, passed, retrieved, llm, doc_pages))
 
 
@@ -313,6 +316,26 @@ def _blocks_for_chunk(chunk, score, rank, query: Query, required, all_chunks) ->
         blocks.append(_Block(chunk, score, rank, members, covered, len(lead),
                              sum(matched(c, all_terms) for c in soft), section=body > 0))
     return blocks
+
+
+def _answer_parts(passed, query: Query, lexical, retrieved, doc_pages, all_chunks, whole: Answer) -> Answer:
+    """ "Responsibilities and achievements": when no passage answers both topics at
+    once, answer each topic on its own. Every topic must be supported by the
+    document; otherwise the exact error is returned, naming the unanswered part."""
+    texts, cites, seen = [], [], set()
+    for part in query.parts:
+        ans = _extractive_answer(passed, part, lexical, retrieved, doc_pages, all_chunks)
+        if ans.status != "answered":
+            ans.reason = f"Part of the question is not answered (\u201c{part.text.strip(' ?.')}\u201d): {ans.reason}"
+            return ans
+        texts.extend(line for line in ans.answer.split("\n") if line not in texts)
+        for c in ans.citations:
+            if (c.chunk_id, c.offset) not in seen:
+                seen.add((c.chunk_id, c.offset))
+                cites.append(c)
+    return Answer(status="answered", answer="\n".join(texts), citations=cites, retrieved=whole.retrieved,
+                  reason=f"Extractive mode (no LLM key configured): the question's {len(query.parts)} topics "
+                         "were answered separately, quoted verbatim from the document.")
 
 
 def _extractive_answer(passed, query: Query, lexical, retrieved, doc_pages, all_chunks) -> Answer:

@@ -53,6 +53,13 @@ FILLER = set("""
 tell explain describe know knows mean please give list say according document pdf file mention
 mentioned state stated write written text uploaded kind type like exactly briefly happen summary
 summarise summarize overview detail details information info anything
+share show outline highlight elaborate discuss provide walk
+""".split())
+
+# Qualifiers ("key responsibilities", "main projects"): soft, and never required on
+# their own, since the document rarely repeats them.
+QUALIFIER = set("""
+key main major important notable primary overall top biggest significant
 """.split())
 
 # Meta-words: they describe the answer type or the person, not the topic. Soft.
@@ -72,7 +79,10 @@ SYNONYM_GROUPS = [
     "qualification qualified degree certification certificate certified diploma education",
     "conference speaker speak spoke spoken talk keynote summit meetup presentation",
     "award achieve achieved achievement accomplishment honour honor recognition prize received ranked won winner",
-    "skill expertise proficient proficiency competency technical technology technologies tool stack",
+    "skill expertise proficient proficiency competency technical technology technologies tool stack strength",
+    # A CV lists responsibilities as bullets under "Experience" and rarely uses the word.
+    "responsibility responsibilities responsible duty duties experience",
+    "career experience employment",
     "language languages programming coding",
     "build built create created develop developed design designed make made implement implemented",
     "manage managed management lead led mentor mentored supervise supervised head headed oversee oversaw",
@@ -142,22 +152,38 @@ class Concept:
     word: str              # as written in the question
     variants: frozenset    # stems that satisfy it
     soft: bool = False
+    qualifier: bool = False
 
 
 @dataclass
 class Query:
     text: str
     concepts: list[Concept] = field(default_factory=list)
+    # "responsibilities and achievements": one sub-query per coordinated topic.
+    # Empty for a single-topic question.
+    parts: list["Query"] = field(default_factory=list)
 
     @property
     def required(self) -> list[Concept]:
         """Concepts that must be answered. If a question only has meta-words
-        ("What are his skills?"), those become required."""
+        ("What are his skills?"), those become required; qualifiers ("key") only
+        when nothing else is left."""
         hard = [c for c in self.concepts if not c.soft]
-        return hard or list(self.concepts)
+        return hard or [c for c in self.concepts if not c.qualifier] or list(self.concepts)
+
+
+_COORDINATION = re.compile(r"\b(?:and|as well as|plus|along with)\b|[,;&/]", re.I)
 
 
 def parse_query(question: str) -> Query:
+    q = _parse_one(question)
+    parts = [p for p in (_parse_one(t) for t in _COORDINATION.split(question)) if p.concepts]
+    if len(parts) >= 2:
+        q.parts = parts
+    return q
+
+
+def _parse_one(question: str) -> Query:
     q = Query(question)
     seen: set[str] = set()
     for w in words(question):
@@ -168,7 +194,9 @@ def parse_query(question: str) -> Query:
             continue
         seen.add(s)
         variants = frozenset({s} | _SYNONYMS.get(s, set()))
-        q.concepts.append(Concept(w, variants, soft=(s in _SOFT_STEMS or w in SOFT)))
+        qualifier = w in QUALIFIER
+        q.concepts.append(Concept(w, variants, soft=(qualifier or s in _SOFT_STEMS or w in SOFT),
+                                  qualifier=qualifier))
     return q
 
 
@@ -206,6 +234,15 @@ class LexicalIndex:
         """
         if not self.size or not query.concepts:
             return [0.0] * self.size, [0.0] * self.size
+        if query.parts:
+            # A chunk that fully answers one topic of "X and Y" is relevant even
+            # though it says nothing about the other topic.
+            cov, bm25 = self.scores(Query(query.text, query.concepts))
+            for part in query.parts:
+                p_cov, p_bm = self.scores(part)
+                cov = [max(a, b) for a, b in zip(cov, p_cov)]
+                bm25 = [max(a, b) for a, b in zip(bm25, p_bm)]
+            return cov, bm25
         required = {id(c) for c in query.required}
         idf = {id(c): self._idf(self.concept_df(c)) for c in query.concepts}  # absent -> highest
         total = sum(idf[r] for r in required)

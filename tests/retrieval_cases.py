@@ -36,9 +36,18 @@ CV_ANSWERABLE = [
     ("What qualifications does he hold?", ["M.Tech"]),
     ("How big was the team he managed?", ["six engineers"]),
     ("What dashboards did he build?", ["Power BI"]),
+    # reported from production: framing words, qualifiers and two-topic questions
+    ("Share about projects", ["GridSense"]),
+    ("What are the key responsibilities and achievements mentioned in this document?",
+     ["EcoStruxure", "Innovation Award"]),
+    ("What are his key responsibilities?", ["EcoStruxure"]),
+    ("Give me an overview of his career", ["Schneider Electric"]),
+    ("What are his main strengths?", ["Python"]),
 ]
 
 CV_UNANSWERABLE = [
+    "Tell me about his projects and salary",
+    "What are his key responsibilities at Google?",
     "Tell me about Microsoft Research",
     "Did the candidate work at Google?",
     "What is the candidate's expected salary?",
