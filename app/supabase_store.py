@@ -2,7 +2,7 @@
 
 Layout (see supabase/schema.sql):
 
-* Storage bucket ``documents`` (private): the uploaded PDF at ``<document id>.pdf``.
+* Storage bucket ``documents`` (private): the uploaded PDF at ``<owner>/<document id>.pdf``.
   Browsers upload straight to it with a signed upload URL, so PDFs never pass
   through the 4.5 MB Vercel request limit.
 * Table ``public.documents``: one row per document with the extracted page text,
@@ -164,31 +164,34 @@ class SupabaseStore(DocumentStore):
         self.ttl = timedelta(hours=ttl_hours)
 
     @staticmethod
-    def object_path(doc_id: str) -> str:
-        return f"{doc_id}.pdf"
+    def object_path(owner: str, doc_id: str) -> str:
+        """Uploads live under the owner's hash, so a browser can only ever process
+        (and so read) a PDF it uploaded itself, even if it learns another id."""
+        return f"{owner}/{doc_id}.pdf"
 
     # --- direct upload ---------------------------------------------------------------
-    def signed_upload_url(self, doc_id: str) -> str:
-        return self.client.create_signed_upload_url(self.object_path(doc_id))
+    def signed_upload_url(self, owner: str, doc_id: str) -> str:
+        return self.client.create_signed_upload_url(self.object_path(owner, doc_id))
 
-    def download_upload(self, doc_id: str, max_bytes: int) -> bytes:
-        return self.client.download(self.object_path(doc_id), max_bytes)
+    def download_upload(self, owner: str, doc_id: str, max_bytes: int) -> bytes:
+        return self.client.download(self.object_path(owner, doc_id), max_bytes)
 
-    def discard_upload(self, doc_id: str) -> None:
+    def discard_upload(self, owner: str, doc_id: str) -> None:
         try:
-            self.client.remove([self.object_path(doc_id)])
+            self.client.remove([self.object_path(owner, doc_id)])
         except StorageError as exc:  # best effort: the daily cleanup retries
             log.warning("Could not delete upload %s: %s", doc_id, exc)
 
     # --- store API -------------------------------------------------------------------
     def create(self, *, filename, size_bytes, extracted: ExtractedPDF, chunk_size, chunk_overlap,
-               doc_id=None, storage_path=None) -> Document:
+               owner, doc_id=None, storage_path=None) -> Document:
         doc = super().create(filename=filename, size_bytes=size_bytes, extracted=extracted,
-                             chunk_size=chunk_size, chunk_overlap=chunk_overlap, doc_id=doc_id)
+                             chunk_size=chunk_size, chunk_overlap=chunk_overlap, owner=owner, doc_id=doc_id)
         now = _now()
         try:
             row = self.client.insert({
                 "id": doc.id,
+                "owner_hash": owner,
                 "filename": filename,
                 "size_bytes": size_bytes,
                 "storage_path": storage_path,
@@ -229,7 +232,7 @@ class SupabaseStore(DocumentStore):
         pages = [PageText(number=p["number"], text=p["text"]) for p in row["pages"]]
         extracted = ExtractedPDF(pages=pages, page_count=row["page_count"], empty_pages=row["empty_pages"])
         doc = Document(id=row["id"], filename=row["filename"], size_bytes=row["size_bytes"],
-                       extracted=extracted, embedder=self.embedder)
+                       extracted=extracted, embedder=self.embedder, owner=row.get("owner_hash") or "")
         doc.rechunk(row["chunk_size"], row["chunk_overlap"], version=row["version"])
         self._remember(doc)
         return doc

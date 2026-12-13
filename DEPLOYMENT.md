@@ -16,6 +16,13 @@ step and no Node code are needed.
 | Upload limit | 4 MB on Vercel (its request body limit is 4.5 MB), 50 MB locally | **50 MB** (the Supabase Free plan per-file maximum) |
 | Expiry | when the instance goes away | `DOCUMENT_TTL_HOURS` (default 24 h), removed by a daily cron |
 
+Privacy: there are no accounts. Each browser gets a random key in an `HttpOnly` cookie, and a
+document can only be read, re-chunked, asked or deleted with the cookie of the browser that
+uploaded it (the table stores a SHA-256 of the key, not the key). In Supabase mode uploads are
+also stored under that hash (`<owner>/<id>.pdf`), so another browser cannot process someone
+else's upload even if it learns the id. To also keep strangers from using the site at all,
+turn on Vercel **Deployment Protection** or share the URL privately.
+
 How persistence works: chunks and the search index are never stored. They are rebuilt from the
 stored page text and chunk settings, so the table holds one small row per document. Before serving
 a cached document an instance reads the row's `version`, so a re-chunk made on another instance
@@ -42,6 +49,8 @@ the slowest request is an LLM answer (`LLM_TIMEOUT_SECONDS`, default 60 s).
 
 1. Create a project at [supabase.com](https://supabase.com) (the Free plan is enough).
 2. **SQL Editor → New query**: paste `supabase/schema.sql` and run it. It is safe to run again.
+   **Already set up Supabase before document privacy was added? Run it again**: it adds the
+   `owner_hash` column. Until then, new uploads fail with *"Document storage is unavailable"*.
    Check **Storage**: a private bucket named `documents` now exists. (If your project rejects
    the `file_size_limit` / `allowed_mime_types` columns, create the bucket in the dashboard
    instead: private, 50 MB, MIME type `application/pdf`.)
@@ -131,11 +140,12 @@ mount (on Vercel a route declared after the mount loses to the CDN copy), and th
 
 | Symptom | Cause and fix |
 |---|---|
+| *"Document not found..."* on another device, in another browser or after clearing cookies | Expected: documents belong to the browser that uploaded them (session cookie). Upload the PDF again there. |
 | *"Document not found. It may have expired; please upload it again."* | Memory mode: the request reached an instance without the document (cold start, redeploy, scale-out). Supabase mode: the document is older than `DOCUMENT_TTL_HOURS` or was deleted. Upload again; set up Supabase to stop the first case. |
 | *"This PDF is larger than the server accepts"* or *"File is larger than the 4 MB limit"* | Memory mode on Vercel: the 4.5 MB request limit. Set up Supabase (50 MB), or compress or split the PDF. |
 | *"This PDF is larger than the storage limit"* | Over the bucket's `file_size_limit` (50 MB). |
 | *"Storage rejected the upload (401)"* or *(400)* | Set `SUPABASE_PUBLISHABLE_KEY`; check the bucket exists, is named like `SUPABASE_BUCKET` and allows `application/pdf`. |
-| `503` *"Document storage is unavailable"* | The function could not reach Supabase or was refused: check `SUPABASE_URL`, the secret key, that `schema.sql` ran, and the function logs. Paused Free projects must be resumed in the Supabase dashboard. |
+| `503` *"Document storage is unavailable"* | The function could not reach Supabase or was refused: check `SUPABASE_URL`, the secret key, that the **latest** `schema.sql` ran (a missing `owner_hash` column fails every upload), and the function logs. Paused Free projects must be resumed in the Supabase dashboard. |
 | Cron shows `401` / `503` | `CRON_SECRET` missing or different from the value Vercel sends. Set it and redeploy. |
 | Toast *"Embedding fallback"* | `EMBEDDING_PROVIDER=local` could not load the model. Set `EMBEDDING_PROVIDER=tfidf` (or `openai`). |
 | Answers are verbatim quotes, engine panel says *Extractive mode* | No LLM key is set, or the deployment predates it. Add `ANTHROPIC_API_KEY` and redeploy. |

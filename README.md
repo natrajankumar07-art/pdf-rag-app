@@ -108,8 +108,13 @@ See `.env.example` for every variable. The important ones:
 | POST | `/api/documents/{id}/chunks` | `{chunk_size, chunk_overlap}`. Regenerates chunks and the index. |
 | POST | `/api/documents/{id}/ask` | `{question}`. Returns `status` (`answered`/`insufficient`), `answer`, `citations[]`, `retrieved[]`, `reason`. |
 | DELETE | `/api/documents/{id}` | Removes the document |
+| POST | `/api/uploads` | Supabase only. `{filename, size_bytes}`. Returns a signed URL the browser uploads the PDF to. |
+| POST | `/api/documents/{id}/process` | Supabase only. `{filename, chunk_size, chunk_overlap}` after the upload. Same response as `POST /api/documents`. |
+| GET | `/api/maintenance/cleanup` | Deletes expired documents. Needs `Authorization: Bearer $CRON_SECRET` (the Vercel cron sends it). |
 
-Documents live in memory (the 10 most recent by default) and are cleared on restart.
+**Access control.** There are no accounts. The first API response gives each browser a random 256-bit key in an `HttpOnly`, `SameSite=Lax` cookie (`Secure` over HTTPS). A document belongs to the browser that uploaded it: the server stores only the SHA-256 of the key as its owner and answers every document request from another browser with the same 404 as for a document that does not exist. Knowing a document id is therefore not enough to read it. API clients must keep the cookie between requests.
+
+Without Supabase, documents live in memory (the 10 most recent by default) and are cleared on restart. With Supabase they persist for `DOCUMENT_TTL_HOURS` (see [DEPLOYMENT.md](DEPLOYMENT.md)).
 
 ## Tests
 
@@ -142,4 +147,5 @@ Also covered: a 300-page PDF, randomised property tests for the chunker, the Ant
 - **Scanned PDFs** are detected and rejected with a clear message. OCR is not built in; run `ocrmypdf` first. Pages without text inside an otherwise text-based PDF are skipped and listed in the UI.
 - **Extractive mode** (no API key) is conservative. It never answers without support. It understands word forms and the synonym list in `app/lexical.py`, but not meaning in general, so a question worded very differently from the document can still return the error. Use an LLM key for natural-language answers.
 - **Thresholds** depend on the embedding model. The defaults were calibrated on the test documents. Run `python -m tests.retrieval_cases` and tune `MIN_SIMILARITY` / `MIN_LEXICAL_COVERAGE` on your own documents.
-- Storage is in memory unless Supabase is configured (see [DEPLOYMENT.md](DEPLOYMENT.md)): then PDFs and their text persist for `DOCUMENT_TTL_HOURS` and are shared by all instances. There is no user authentication: anyone who has a document's random 32-character id can read it until it expires. Put the app behind your own auth before sharing it widely.
+- Storage is in memory unless Supabase is configured (see [DEPLOYMENT.md](DEPLOYMENT.md)): then PDFs and their text persist for `DOCUMENT_TTL_HOURS` and are shared by all instances.
+- **Documents are private to one browser, not to a person.** Another device, another browser, a private window or cleared cookies start a new, empty session; documents uploaded elsewhere cannot be opened there. Anyone using the same browser profile can see its documents. There is no sign-in, so anyone who can reach the site can upload and ask questions (and use your LLM key): keep the URL private or put the site behind your own access control (for example Vercel Deployment Protection) if that matters.

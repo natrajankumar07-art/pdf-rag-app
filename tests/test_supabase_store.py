@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 import app.main as main
+from app.auth import COOKIE, owner_of
 from app.config import Settings
 from app.embeddings import TfidfEmbedder
 from app.supabase_store import SupabaseClient, SupabaseStore
@@ -34,6 +35,13 @@ def instance_a(fake, client, monkeypatch):
     a = new_instance(fake)
     monkeypatch.setattr(main, "store", a)
     return a
+
+
+def owner(client) -> str:
+    """Owner hash of the test client's browser session (cookie set on first /api call)."""
+    if COOKIE not in client.cookies:
+        client.get("/api/config")
+    return owner_of(client.cookies[COOKIE])
 
 
 def use(monkeypatch, instance):
@@ -119,8 +127,10 @@ def test_direct_upload_flow_persists_document(client, fake, instance_a):
     assert re.fullmatch(r"[0-9a-f]{32}", doc_id)
     assert body["total"] == len(body["chunks"]) > 0 and body["version"] == 1
     row = fake.rows[doc_id]
-    assert row["chunk_size"] == 1000 and row["storage_path"] == f"{doc_id}.pdf"
-    assert f"{doc_id}.pdf" in fake.objects
+    path = f"{owner(client)}/{doc_id}.pdf"
+    assert row["chunk_size"] == 1000 and row["storage_path"] == path and row["owner_hash"] == owner(client)
+    assert path in fake.objects
+    assert client.cookies[COOKIE] not in json.dumps(fake.rows)  # only the hash is stored
     assert "Schneider Electric" in "".join(p["text"] for p in row["pages"])
 
     res = ask(client, doc_id, "Tell me about Schneider Electric").json()
@@ -204,7 +214,7 @@ def test_invalid_pdf_upload_is_rejected_and_removed(client, fake, instance_a):
 def test_oversized_object_is_rejected_and_removed(client, fake, instance_a, monkeypatch):
     monkeypatch.setattr(main.settings, "max_upload_mb", 1)
     doc_id = "a" * 32
-    fake.put_object(f"{doc_id}.pdf", b"%PDF-1.4\n" + b"0" * (2 * 1024 * 1024))
+    fake.put_object(f"{owner(client)}/{doc_id}.pdf", b"%PDF-1.4\n" + b"0" * (2 * 1024 * 1024))
     r = client.post(f"/api/documents/{doc_id}/process",
                     json={"filename": "big.pdf", "chunk_size": 1000, "chunk_overlap": 200})
     assert r.status_code == 413
@@ -253,7 +263,7 @@ def test_cleanup_endpoint_needs_the_cron_secret(client, fake, monkeypatch):
     assert client.get("/api/maintenance/cleanup", headers={"Authorization": "Bearer wrong"}).status_code == 401
     r = client.get("/api/maintenance/cleanup", headers={"Authorization": "Bearer s3cret"})
     assert r.status_code == 200 and r.json() == {"deleted": 1}
-    assert set(fake.rows) == {alive} and set(fake.objects) == {f"{alive}.pdf"}
+    assert set(fake.rows) == {alive} and set(fake.objects) == {f"{owner(client)}/{alive}.pdf"}
     assert expired not in fake.rows
 
 

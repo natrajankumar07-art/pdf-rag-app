@@ -28,6 +28,7 @@ class Document:
     size_bytes: int
     extracted: ExtractedPDF
     embedder: object
+    owner: str = ""  # SHA-256 of the uploading browser's session key (see auth.py)
     chunk_size: int = 0
     chunk_overlap: int = 0
     chunks: list[Chunk] = field(default_factory=list)
@@ -120,10 +121,11 @@ class DocumentStore:
 
     # --- public API ------------------------------------------------------------------
     def create(self, *, filename: str, size_bytes: int, extracted: ExtractedPDF, chunk_size: int,
-               chunk_overlap: int, doc_id: str | None = None, storage_path: str | None = None) -> Document:
+               chunk_overlap: int, owner: str, doc_id: str | None = None,
+               storage_path: str | None = None) -> Document:
         """Index a newly extracted PDF and store it. Raises if indexing fails."""
         doc = Document(id=doc_id or new_document_id(), filename=filename, size_bytes=size_bytes,
-                       extracted=extracted, embedder=self.embedder)
+                       extracted=extracted, embedder=self.embedder, owner=owner)
         doc.rechunk(chunk_size, chunk_overlap)
         self._remember(doc)
         return doc

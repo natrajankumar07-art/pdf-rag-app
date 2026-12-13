@@ -17,6 +17,12 @@ create table if not exists public.documents (
   expires_at    timestamptz not null
 );
 
+-- Owner: SHA-256 of the uploading browser's session key (app/auth.py). Only that
+-- browser can read the document. Added after the first release: re-running this
+-- file upgrades an existing table. Older rows have no owner and can't be opened
+-- (they expire with DOCUMENT_TTL_HOURS).
+alter table public.documents add column if not exists owner_hash text;
+
 create index if not exists documents_expires_at_idx on public.documents (expires_at);
 
 -- Row Level Security on, and no policies: the public (anon / publishable) key can

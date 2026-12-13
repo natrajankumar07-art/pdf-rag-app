@@ -139,3 +139,4 @@ def test_schema_locks_down_table_and_bucket():
     sql = (ROOT / "supabase/schema.sql").read_text().lower()
     assert "enable row level security" in sql and "create policy" not in sql
     assert "'documents', 'documents', false" in sql and "application/pdf" in sql
+    assert "add column if not exists owner_hash" in sql  # re-running upgrades older tables

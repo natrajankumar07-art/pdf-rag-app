@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from . import config
+from . import auth, config
 from .config import settings
 from .embeddings import embedder_note, get_embedder
 from .llm import LLMError, make_llm
@@ -54,6 +54,7 @@ def make_store(s) -> DocumentStore:
 
 
 app = FastAPI(title="PDF RAG", version="1.0.0", lifespan=lifespan)
+auth.install(app)
 store = make_store(settings)
 _DOC_ID = re.compile(r"^[0-9a-f]{32}$")
 
@@ -129,6 +130,7 @@ def get_config():
 
 @app.post("/api/documents")
 async def upload_document(
+    request: Request,
     file: UploadFile = File(...),
     chunk_size: int = Form(config.CHUNK_SIZE_DEFAULT),
     chunk_overlap: int = Form(config.CHUNK_OVERLAP_DEFAULT),
@@ -162,16 +164,17 @@ async def upload_document(
     except PDFError as exc:
         raise HTTPException(422, str(exc)) from exc
 
-    doc = await _index(name, len(buf), extracted, params)
+    doc = await _index(name, len(buf), extracted, params, owner=request.state.owner)
     return {"document": doc.info(), **doc.chunk_payload()}
 
 
-async def _index(name: str, size: int, extracted, params: ChunkSettings, doc_id=None, storage_path=None):
+async def _index(name: str, size: int, extracted, params: ChunkSettings, owner: str, doc_id=None,
+                 storage_path=None):
     try:
         return await run_in_threadpool(
             lambda: store.create(filename=name, size_bytes=size, extracted=extracted,
                                  chunk_size=params.chunk_size, chunk_overlap=params.chunk_overlap,
-                                 doc_id=doc_id, storage_path=storage_path))
+                                 owner=owner, doc_id=doc_id, storage_path=storage_path))
     except StorageError:
         raise
     except Exception as exc:
@@ -188,7 +191,7 @@ def _pdf_name(name: str) -> str:
 
 # --- direct upload (Supabase): the browser sends the PDF straight to Storage ------------
 @app.post("/api/uploads")
-async def create_upload(req: UploadRequest):
+async def create_upload(req: UploadRequest, request: Request):
     """Step 1: reserve a document id and return a signed URL to upload the PDF to."""
     if not store.direct_upload:
         raise HTTPException(404, "Direct upload is not enabled on this server; POST the file to /api/documents.")
@@ -198,7 +201,7 @@ async def create_upload(req: UploadRequest):
     if req.size_bytes > settings.max_upload_mb * 1024 * 1024:
         raise HTTPException(413, f"File is larger than the {settings.max_upload_mb} MB limit.")
     doc_id = new_document_id()
-    url = await run_in_threadpool(store.signed_upload_url, doc_id)
+    url = await run_in_threadpool(store.signed_upload_url, request.state.owner, doc_id)
     headers = {"x-upsert": "false"}
     if settings.supabase_publishable_key:
         headers["apikey"] = settings.supabase_publishable_key
@@ -206,60 +209,68 @@ async def create_upload(req: UploadRequest):
 
 
 @app.post("/api/documents/{doc_id}/process")
-async def process_upload(doc_id: str, req: ProcessRequest):
+async def process_upload(doc_id: str, req: ProcessRequest, request: Request):
     """Step 2: after the browser uploaded the PDF, extract, chunk, index and store it."""
     if not store.direct_upload:
         raise HTTPException(404, "Direct upload is not enabled on this server.")
     if not _DOC_ID.match(doc_id):
         raise HTTPException(404, "Upload not found.")
     name = _pdf_name(req.filename)
+    owner = request.state.owner
     existing = await run_in_threadpool(store.get, doc_id)
     if existing:  # repeated request: the document is already processed
+        if not auth.same_owner(existing.owner, owner):
+            raise HTTPException(404, "Upload not found.")
         return {"document": existing.info(), **existing.chunk_payload()}
     limit = settings.max_upload_mb * 1024 * 1024
     try:
-        data = await run_in_threadpool(store.download_upload, doc_id, limit)
+        data = await run_in_threadpool(store.download_upload, owner, doc_id, limit)
     except ObjectNotFound as exc:
         raise HTTPException(404, "Upload not found. Please upload the file again.") from exc
     except ObjectTooLarge as exc:
-        await run_in_threadpool(store.discard_upload, doc_id)
+        await run_in_threadpool(store.discard_upload, owner, doc_id)
         raise HTTPException(413, f"File is larger than the {settings.max_upload_mb} MB limit.") from exc
     try:
         extracted = await run_in_threadpool(extract_pdf, data, settings.max_pages)
     except PDFError as exc:
-        await run_in_threadpool(store.discard_upload, doc_id)
+        await run_in_threadpool(store.discard_upload, owner, doc_id)
         raise HTTPException(422, str(exc)) from exc
-    doc = await _index(name, len(data), extracted, req, doc_id=doc_id,
-                       storage_path=store.object_path(doc_id))
+    doc = await _index(name, len(data), extracted, req, owner=owner, doc_id=doc_id,
+                       storage_path=store.object_path(owner, doc_id))
     return {"document": doc.info(), **doc.chunk_payload()}
 
 
-async def _get_doc(doc_id: str):
+_NOT_FOUND = "Document not found. It may have expired; please upload it again."
+
+
+async def _get_doc(doc_id: str, request: Request):
+    """The document, if it exists and belongs to this browser. Someone else's document
+    gets the same 404 as a missing one, so ids cannot be probed."""
     doc = await run_in_threadpool(store.get, doc_id) if _DOC_ID.match(doc_id) else None
-    if not doc:
-        raise HTTPException(404, "Document not found. It may have expired; please upload it again.")
+    if not doc or not auth.same_owner(doc.owner, request.state.owner):
+        raise HTTPException(404, _NOT_FOUND)
     return doc
 
 
 @app.get("/api/documents/{doc_id}")
-async def get_document(doc_id: str):
-    doc = await _get_doc(doc_id)
+async def get_document(doc_id: str, request: Request):
+    doc = await _get_doc(doc_id, request)
     return {"document": doc.info(), **doc.chunk_payload()}
 
 
 @app.post("/api/documents/{doc_id}/chunks")
-async def rechunk_document(doc_id: str, params: ChunkSettings):
-    doc = await _get_doc(doc_id)
+async def rechunk_document(doc_id: str, params: ChunkSettings, request: Request):
+    doc = await _get_doc(doc_id, request)
     try:
         await run_in_threadpool(store.rechunk, doc, params.chunk_size, params.chunk_overlap)
     except KeyError as exc:
-        raise HTTPException(404, "Document not found. It may have expired; please upload it again.") from exc
+        raise HTTPException(404, _NOT_FOUND) from exc
     return doc.chunk_payload()
 
 
 @app.post("/api/documents/{doc_id}/ask")
-async def ask(doc_id: str, q: Question):
-    doc = await _get_doc(doc_id)
+async def ask(doc_id: str, q: Question, request: Request):
+    doc = await _get_doc(doc_id, request)
     question = q.question.strip()
     if not question:
         raise HTTPException(422, "Please enter a question.")
@@ -272,9 +283,9 @@ async def ask(doc_id: str, q: Question):
 
 
 @app.delete("/api/documents/{doc_id}")
-def delete_document(doc_id: str):
-    if not _DOC_ID.match(doc_id) or not store.delete(doc_id):
-        raise HTTPException(404, "Document not found.")
+async def delete_document(doc_id: str, request: Request):
+    await _get_doc(doc_id, request)
+    await run_in_threadpool(store.delete, doc_id)
     return {"deleted": doc_id}
 
 

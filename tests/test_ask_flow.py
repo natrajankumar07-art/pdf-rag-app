@@ -216,7 +216,7 @@ def test_direct_upload_to_supabase_in_browser(page, monkeypatch):
     page.set_input_files("#file-input", str(FIXTURES / "cv.pdf"))
     expect(page.locator("#workspace")).to_be_visible(timeout=20000)
     (doc_id,) = fake.rows
-    assert f"{doc_id}.pdf" in fake.objects
+    assert [p.split("/")[1] for p in fake.objects] == [f"{doc_id}.pdf"]
 
     monkeypatch.setattr(main, "store", new_instance(fake))  # next request lands on a cold instance
     page.fill("#question", "Tell me about Schneider Electric")
@@ -238,3 +238,27 @@ def test_direct_upload_over_bucket_limit_in_browser(page, monkeypatch):
     page.set_input_files("#file-input", str(FIXTURES / "handbook.pdf"))
     sync_api.expect(page.locator(".toast.error")).to_contain_text("larger than the storage limit")
     assert fake.rows == {} and fake.objects == {}
+
+
+def test_document_is_private_to_the_uploading_browser(page, server_url):
+    expect = sync_api.expect
+    with page.expect_response("**/api/documents") as resp:
+        page.set_input_files("#file-input", str(FIXTURES / "handbook.pdf"))
+    doc_id = resp.value.json()["document"]["id"]
+    expect(page.locator("#workspace")).to_be_visible(timeout=20000)
+
+    (cookie,) = [c for c in page.context.cookies() if c["name"] == "docqa_session"]
+    assert cookie["httpOnly"] and cookie["sameSite"] == "Lax"
+    assert "docqa_session" not in page.evaluate("document.cookie")  # invisible to page scripts
+
+    assert page.request.get(f"{server_url}/api/documents/{doc_id}").status == 200
+    other = page.context.browser.new_context()  # another browser profile / device
+    try:
+        r = other.request.get(f"{server_url}/api/documents/{doc_id}")
+        assert r.status == 404
+        r = other.request.post(f"{server_url}/api/documents/{doc_id}/ask",
+                               data={"question": "When was Northwind Solar founded?"})
+        assert r.status == 404
+    finally:
+        other.close()
+    assert page.errors == []
