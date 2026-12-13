@@ -8,20 +8,12 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
 from .config import INSUFFICIENT_INFO_ERROR, Settings
-from .embeddings import loose_tokens, tokenize
+from .lexical import Query, matched, parse_query, terms
 from .llm import SYSTEM_PROMPT, LLMError, build_user_prompt, parse_llm_json
 from .chunking import pages_for_span
 from .store import Document
 
 log = logging.getLogger("rag.pipeline")
-
-# Words that carry no meaning for "does the document answer this?" checks.
-_QUESTION_FILLER = {
-    "tell", "explain", "describe", "know", "mean", "doe", "did", "please", "give", "list",
-    "say", "according", "document", "pdf", "file", "mention", "mentioned", "state", "stated",
-    "write", "written", "text", "uploaded", "kind", "type", "like", "exactly", "briefly",
-    "long", "happen", "work",
-}
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])[\"')\]]*\s+(?=[A-Z0-9\"'(\[])|\n\s*\n")
 
@@ -105,10 +97,6 @@ def locate_quote(quote: str, chunk_text: str) -> tuple[int, str] | None:
     return None
 
 
-def query_keywords(question: str) -> set[str]:
-    return {t for t in tokenize(question) if t not in _QUESTION_FILLER}
-
-
 def _split_sentences(text: str) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
     start = 0
@@ -141,6 +129,7 @@ def answer_question(doc: Document, question: str, settings: Settings, llm) -> An
     doc_pages = (doc.page_starts, doc.page_numbers)
     provider = doc.embedding_provider
     threshold = settings.threshold_for(provider)
+    lex_threshold = settings.lexical_threshold()
     mode = f"llm:{llm.name}:{llm.model}" if llm else "extractive"
 
     def done(ans: Answer) -> Answer:
@@ -149,34 +138,39 @@ def answer_question(doc: Document, question: str, settings: Settings, llm) -> An
         return ans
 
     hits = index.search(question, settings.top_k)
+
+    def ok(h) -> bool:  # dense providers: either signal may admit a chunk
+        return h.score >= threshold or (index.dense and h.lexical >= lex_threshold)
+
     retrieved = [
         {
             "chunk_id": chunks[h.index].id,
             "pages": chunks[h.index].pages,
             "score": round(h.score, 4),
-            "passed": h.score >= threshold,
+            "lexical": round(h.lexical, 4),
+            "passed": ok(h),
             "text": chunks[h.index].text,
         }
         for h in hits
     ]
-    passed = [(chunks[h.index], h.score) for h in hits if h.score >= threshold]
+    passed = [(chunks[h.index], h.score) for h in hits if ok(h)]
 
     if not passed:
         best = hits[0].score if hits else 0.0
         return done(Answer(
             status="insufficient", answer=INSUFFICIENT_INFO_ERROR, retrieved=retrieved,
-            reason=f"No chunk reached the similarity threshold (best {best:.3f} < {threshold:.2f}).",
+            reason=f"No chunk reached the relevance threshold (best {best:.3f} < {threshold:.2f}).",
         ))
 
-    keywords = query_keywords(question)
-    if not keywords:
+    query = parse_query(question)
+    if not query.concepts:
         return done(Answer(
             status="insufficient", answer=INSUFFICIENT_INFO_ERROR, retrieved=retrieved,
             reason="The question has no searchable content words.",
         ))
 
     if llm is None:
-        return done(_extractive_answer(passed, keywords, retrieved, question, doc_pages))
+        return done(_extractive_answer(passed, query, index.lexical, retrieved, doc_pages, chunks))
     return done(_llm_answer(question, passed, retrieved, llm, doc_pages))
 
 
@@ -222,62 +216,190 @@ def _llm_answer(question, passed, retrieved, llm, doc_pages) -> Answer:
                   retrieved=retrieved, reason=reason)
 
 
-def _extractive_answer(passed, keywords: set[str], retrieved, question: str, doc_pages) -> Answer:
-    """No-LLM fallback: quote the document verbatim, under a strict sufficiency rule.
+_BULLET = re.compile(r"(?:^|(?<=\s))[\u2022\u25aa\u25e6\u25cf\u2023\u25a0\u2043\u27a2\uf0b7]\s*")
+_END_PUNCT = re.compile(r"[.!?;:][\"')\]]*$")
+_LABEL_LINE = re.compile(r"^[^:]{2,40}:\s+\S")  # "Programming languages: Python, SQL"
+MAX_SECTION_UNITS = 6
+MAX_BLOCKS = 3
+MAX_UNITS = 8
 
-    Without a language model we cannot judge meaning, so the rule is conservative:
-    EVERY key term of the question must occur in one retrieved chunk (otherwise the
-    exact error is returned). The answer is then the one or two sentences from that
-    chunk that cover the most key terms. False "insufficient" results are possible
-    (synonyms are not understood); unsupported answers are not.
+
+@dataclass
+class _Unit:
+    offset: int
+    text: str
+    heading: bool
+    terms: set
+
+
+def _units(text: str) -> list[_Unit]:
+    """Split a chunk into answerable units: sentences, bullet items and short lines.
+
+    Resumes and slide-like PDFs rarely use full sentences, so bullets and lines
+    without end punctuation are kept. A short line that is not a bullet, a
+    "Label: value" line or a sentence is marked as a heading.
     """
-    best = None
-    best_missing: set[str] = set(keywords)
-    for chunk, score in passed:
-        chunk_toks = set(tokenize(chunk.text))
-        missing = keywords - chunk_toks
-        if not missing:
-            best = (chunk, score)
-            break  # passed is ordered by similarity
-        if len(missing) < len(best_missing):
-            best_missing = missing
-    if best is None:
-        return Answer(status="insufficient", answer=INSUFFICIENT_INFO_ERROR, retrieved=retrieved,
-                      reason="The retrieved text does not mention all key terms of the question "
-                             f"(missing: {', '.join(sorted(best_missing))}).")
+    out: list[_Unit] = []
+    for para in re.finditer(r"[^\n]+(?:\n(?!\s*\n)[^\n]*)*", text):
+        p_start, p_text = para.start(), para.group()
+        # (offset in paragraph, piece, is_bullet): text before the first bullet
+        # marker is not a bullet; each marker starts a bullet piece.
+        marks = list(_BULLET.finditer(p_text))
+        bounds = [(0, False)] + [(m.end(), True) for m in marks]
+        ends = [m.start() for m in marks] + [len(p_text)]
+        for (off, is_bullet), stop in zip(bounds, ends):
+            piece = p_text[off:stop]
+            for s_off, sent in _split_sentences(piece):
+                sent = sent.strip()
+                if len(sent) < 3:
+                    continue
+                heading = (not is_bullet and len(sent.split()) <= 14 and not _END_PUNCT.search(sent)
+                           and not _LABEL_LINE.match(sent))
+                abs_off = text.find(sent, p_start + off + s_off)
+                if abs_off >= 0:
+                    out.append(_Unit(abs_off, sent, heading, set(terms(sent))))
+    return out
 
-    chunk, score = best
-    q_loose = loose_tokens(question)
-    scored = []
-    for offset, sent in _split_sentences(chunk.text):
-        # Skip headings and fragments: short, or a few words without end punctuation.
-        if len(sent) < 25 or (len(sent.split()) < 8 and not re.search(r"[.!?][\"')\]]*$", sent)):
+
+@dataclass
+class _Block:
+    chunk: object
+    score: float
+    rank: int
+    units: list
+    covered: set          # indexes of required concepts covered by the block
+    lead_cover: int       # required concepts covered by the first unit
+    soft: int             # soft concepts covered
+    section: bool = False  # a heading followed by its content
+
+
+def _following_units(chunk, all_chunks, after: int):
+    """Units of the chunks after ``chunk`` that start at or beyond document offset
+    ``after`` (chunks overlap, so earlier text would repeat). Yields (chunk, unit)."""
+    by_id = {c.id: c for c in all_chunks}
+    nxt = by_id.get(chunk.id + 1)
+    while nxt is not None:
+        for u in _units(nxt.text):
+            if nxt.start + u.offset >= after:
+                yield nxt, u
+        nxt = by_id.get(nxt.id + 1)
+
+
+def _blocks_for_chunk(chunk, score, rank, query: Query, required, all_chunks) -> list[_Block]:
+    units = _units(chunk.text)
+    blocks = []
+    soft = [c for c in query.concepts if c.soft]
+    for i, u in enumerate(units):
+        lead = {k for k, c in enumerate(required) if matched(c, u.terms)}
+        if not lead:
             continue
-        cov = keywords & set(tokenize(sent))
-        loose = q_loose & loose_tokens(sent)
-        if cov:
-            scored.append((len(cov), len(loose), offset, sent, cov, loose))
-    if not scored:
+        members = [(chunk, u)]
+        body = 0
+        if u.heading:  # a matching heading answers with its section
+            # The section may run past the end of this chunk (small chunk sizes):
+            # continue in the following chunks, skipping their overlap.
+            last = units[-1]
+            rest = [(chunk, x) for x in units[i + 1:]]
+            rest += _following_units(chunk, all_chunks, chunk.start + last.offset + len(last.text))
+            for owner, nxt in rest:
+                if len(members) >= MAX_SECTION_UNITS or (nxt.heading and body):
+                    break
+                members.append((owner, nxt))
+                body += not nxt.heading
+            if len(members) == 1:
+                continue  # a bare heading with nothing under it is not an answer
+        all_terms = set().union(*(m.terms for _, m in members))
+        covered = {k for k, c in enumerate(required) if matched(c, all_terms)}
+        blocks.append(_Block(chunk, score, rank, members, covered, len(lead),
+                             sum(matched(c, all_terms) for c in soft), section=body > 0))
+    return blocks
+
+
+def _extractive_answer(passed, query: Query, lexical, retrieved, doc_pages, all_chunks) -> Answer:
+    """No-LLM fallback: answer with verbatim passages, under a strict sufficiency rule.
+
+    1. Every required concept of the question (content words, with stems and
+       synonyms; question meta-words such as "candidate" are not required) must
+       occur somewhere in the document. Otherwise the exact error is returned.
+    2. The answer is built from units (sentences, bullets, lines) of the retrieved
+       chunks. A unit that matches a heading brings its section along, so
+       "Tell me about Schneider Electric" returns that job and its bullet points.
+    3. The chosen units together must cover every required concept. Up to three
+       blocks that each cover the whole question are returned, so list-like
+       questions ("What dashboards did he build?") get every matching item.
+    False "insufficient" results are possible (meaning is not understood beyond
+    the synonym list); unsupported answers are not.
+    """
+    required = query.required
+    absent = [c.word for c in required if not lexical.in_document(c)]
+    if absent:
         return Answer(status="insufficient", answer=INSUFFICIENT_INFO_ERROR, retrieved=retrieved,
-                      reason="No complete sentence in the retrieved text addresses the question.")
-    scored.sort(key=lambda x: (-x[0], -x[1], x[2]))
-    top = scored[0]
-    if top[0] / len(keywords) < 0.5:
+                      reason="The document never mentions: " + ", ".join(absent) + ".")
+
+    blocks: list[_Block] = []
+    for rank, (chunk, score) in enumerate(passed):
+        blocks.extend(_blocks_for_chunk(chunk, score, rank, query, required, all_chunks))
+    if not blocks:
         return Answer(status="insufficient", answer=INSUFFICIENT_INFO_ERROR, retrieved=retrieved,
-                      reason="No sentence in the retrieved text covers enough of the question.")
-    chosen = [top]
-    # Add one more sentence if it covers key terms the first one missed, or if it
-    # is a close neighbour that adds other question words (e.g. "take" in
-    # "how long does the survey take?").
-    top_end = top[2] + len(top[3])
-    for cand in scored[1:]:
-        near = abs(cand[2] - top_end) <= 300 or abs(top[2] - (cand[2] + len(cand[3]))) <= 300
-        if (cand[4] - top[4]) or (near and cand[5] - top[5]):
-            chosen.append(cand)
-            break
-    chosen.sort(key=lambda x: x[2])
-    answer = " ".join(c[3] for c in chosen)
-    cites = [_citation(doc_pages, chunk, c[2], c[3], score) for c in chosen]
+                      reason="No passage in the retrieved text addresses the question.")
+
+    need = set(range(len(required)))
+
+    def key(b: _Block):
+        # A heading that names the topic ("Schneider Electric | Senior Data Engineer")
+        # beats a passing mention of it elsewhere.
+        return (-len(b.covered), -b.lead_cover, not b.section, -b.soft, b.rank, b.units[0][1].offset)
+
+    full = sorted((b for b in blocks if b.covered == need), key=key)
+    if full:
+        chosen = [full[0]]
+        for b in full[1:]:
+            if len(chosen) >= MAX_BLOCKS:
+                break
+            chosen.append(b)
+    else:
+        # Combine passages from one chunk to cover the question (e.g. a sentence
+        # naming the product and the next one giving the figure).
+        chosen = []
+        for rank in sorted({b.rank for b in blocks}):
+            group = sorted((b for b in blocks if b.rank == rank), key=key)
+            pick, got = [], set()
+            for b in group:
+                if b.covered - got:
+                    pick.append(b)
+                    got |= b.covered
+                if got == need or len(pick) >= MAX_BLOCKS:
+                    break
+            if got == need:
+                chosen = pick
+                break
+        if not chosen:
+            best = max(blocks, key=lambda b: len(b.covered))
+            missing = [required[k].word for k in sorted(need - best.covered)]
+            return Answer(status="insufficient", answer=INSUFFICIENT_INFO_ERROR, retrieved=retrieved,
+                          reason="The retrieved text does not cover every key term of the question "
+                                 f"(missing: {', '.join(missing)}).")
+
+    # Collect units, drop repeats (chunks overlap), keep document order per block.
+    seen: set[str] = set()
+    parts: list[tuple[object, float, _Unit]] = []
+    for b in chosen:
+        for owner, u in b.units:
+            norm = " ".join(u.text.split()).lower()
+            if norm in seen or len(parts) >= MAX_UNITS:
+                continue
+            seen.add(norm)
+            parts.append((owner, b.score, u))
+    # A section that continued into a chunk that was not retrieved: list that chunk
+    # as used context so every citation points at a chunk shown as used.
+    used = {r["chunk_id"] for r in retrieved if r["passed"]}
+    for owner, _, _ in parts:
+        if owner.id not in used:
+            used.add(owner.id)
+            retrieved.append({"chunk_id": owner.id, "pages": owner.pages, "score": 0.0, "lexical": 0.0,
+                              "passed": True, "context": True, "text": owner.text})
+    answer = "\n".join(u.text for _, _, u in parts)
+    cites = [_citation(doc_pages, chunk, u.offset, u.text, score) for chunk, score, u in parts]
     return Answer(status="answered", answer=answer, citations=cites, retrieved=retrieved,
                   reason="Extractive mode (no LLM key configured): the answer is quoted verbatim "
                          "from the document.")

@@ -87,6 +87,89 @@ def build_handbook() -> bytes:
     return buf.getvalue()
 
 
+# A fictional CV (person and achievements are invented). Laid out like a typical
+# resume: role headings without full stops, bullet lines, "Label: a, b, c" skill
+# lists, and one section whose bullets end up in a single PDF text block.
+CV_NAME = "Arjun Mehta"
+CV_EXPERIENCE = [
+    ("Schneider Electric | Senior Data Engineer | Bangalore, India | March 2020 to Present", [
+        "Led the migration of the EcoStruxure energy analytics pipeline from on-premise Hadoop to "
+        "Azure Databricks, cutting nightly batch runtime by 62%",
+        "Built a predictive maintenance model for medium-voltage switchgear that reduced unplanned "
+        "outages by 18% across 40 customer sites",
+        "Designed real-time ingestion of 2 million smart meter readings per hour using Apache Kafka "
+        "and Spark Structured Streaming",
+        "Mentored a team of six engineers and introduced code reviews and CI/CD with GitHub Actions",
+    ]),
+    ("Siemens Healthineers | Data Analyst | Pune, India | July 2017 to February 2020", [
+        "Analysed service logs from 3,000 MRI and CT scanners to forecast spare-part demand, "
+        "lowering inventory costs by 11%",
+        "Created Power BI dashboards used by 120 field service managers across South Asia",
+        "Automated monthly quality reports with Python and SQL, saving 30 analyst hours per month",
+    ]),
+    ("Infosys | Software Engineer | Mysore, India | August 2015 to June 2017", [
+        "Developed Java and Spring Boot microservices for a retail banking client in the United Kingdom",
+        "Wrote integration tests that raised automated test coverage from 45% to 80%",
+    ]),
+]
+CV_PROJECTS = [
+    "GridSense: an open-source Python library for anomaly detection in smart meter data, built with "
+    "PyTorch; it has more than 1,200 stars on GitHub",
+    "Carbon Ledger: a web dashboard that tracks Scope 2 emissions for 300 commercial buildings, built "
+    "with FastAPI, PostgreSQL and React",
+]
+CV_ACHIEVEMENTS = [
+    "Received the Schneider Electric Innovation Award in 2022 for the switchgear predictive maintenance programme",
+    "Speaker at PyData Bangalore 2023 on streaming analytics for energy grids",
+    "Ranked in the top 2% of the Kaggle Energy Forecasting competition in 2019",
+]
+CV_SKILLS = [
+    "Programming languages: Python, SQL, Scala, Java",
+    "Data engineering: Apache Spark, Apache Kafka, Airflow, Azure Databricks, Snowflake",
+    "Machine learning: scikit-learn, PyTorch, time-series forecasting, anomaly detection",
+    "Cloud platforms: Microsoft Azure (certified Azure Data Engineer Associate), AWS S3 and Lambda",
+    "Visualisation: Power BI, Tableau",
+]
+CV_EDUCATION = [
+    "M.Tech in Computer Science, Indian Institute of Technology Madras, 2015",
+    "B.E. in Electrical Engineering, PSG College of Technology, Coimbatore, 2013",
+]
+
+
+def build_cv() -> bytes:
+    buf = io.BytesIO()
+    styles = getSampleStyleSheet()
+    body, h2, h3 = styles["BodyText"], styles["Heading2"], styles["Heading4"]
+    story = [
+        Paragraph(CV_NAME, styles["Title"]),
+        Paragraph("Senior Data Engineer | arjun.mehta@example.com | Bangalore, India", body),
+        Paragraph("Professional Summary", h2),
+        Paragraph("Data engineer with more than 8 years of experience building energy and healthcare "
+                  "analytics platforms. Specialises in streaming data pipelines, predictive maintenance "
+                  "and cloud data platforms on Microsoft Azure.", body),
+        Paragraph("Professional Experience", h2),
+    ]
+    for heading, bullets in CV_EXPERIENCE:
+        story.append(Paragraph(heading, h3))
+        for b in bullets:
+            story.append(Paragraph(b, body, bulletText="\u2022"))
+    story.append(PageBreak())
+    story.append(Paragraph("Projects", h2))
+    # One paragraph with inline bullets: extracted as a single text block.
+    story.append(Paragraph("<br/>".join(f"\u2022 {p}" for p in CV_PROJECTS), body))
+    story.append(Paragraph("Achievements", h2))
+    for a in CV_ACHIEVEMENTS:
+        story.append(Paragraph(a, body, bulletText="\u2022"))
+    story.append(Paragraph("Technical Skills", h2))
+    for sk in CV_SKILLS:
+        story.append(Paragraph(sk, body))
+    story.append(Paragraph("Education", h2))
+    for e in CV_EDUCATION:
+        story.append(Paragraph(e, body))
+    SimpleDocTemplate(buf, pagesize=A4, title=f"{CV_NAME} CV").build(story)
+    return buf.getvalue()
+
+
 def build_blank() -> bytes:
     from reportlab.pdfgen import canvas
 
@@ -143,6 +226,7 @@ def write_all() -> None:
     (FIXTURES / "handbook.pdf").write_bytes(handbook)
     (SAMPLE / "northwind-solar-handbook.pdf").write_bytes(handbook)
     (FIXTURES / "blank.pdf").write_bytes(build_blank())
+    (FIXTURES / "cv.pdf").write_bytes(build_cv())
     (FIXTURES / "scanned.pdf").write_bytes(build_image_only())
     (FIXTURES / "large.pdf").write_bytes(build_large())
     (FIXTURES / "not_a_pdf.pdf").write_bytes(b"Hello, I am a text file wearing a .pdf extension.\n")

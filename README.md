@@ -27,14 +27,14 @@ uvicorn app.main:app --port 8000
 
 On the first start, the local embedding model (BAAI/bge-small-en-v1.5, about 70 MB) is downloaded once. A sample document is included at `sample/northwind-solar-handbook.pdf`.
 
-**No API key?** The app still works in **extractive mode**: instead of generating text, it answers with verbatim sentences from the document, under a strict rule (every key term of the question must appear in a retrieved chunk). Add a key to get generated answers.
+**No API key?** The app still works in **extractive mode**: instead of generating text, it answers with verbatim passages from the document (sentences, bullet points, or a whole section when the question names a heading such as a company on a CV), under a strict rule: every key term of the question, or a listed synonym, must appear in the document. Add `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` (locally in `.env`, on a host such as Vercel as a server-side environment variable) to get complete natural-language answers; their citations are still verified against the document.
 
 ## How it works
 
 ```
 PDF ─► PyMuPDF text extraction (per page) ─► page-aware chunker ─► embeddings ─► in-memory index
                                                                                    │
-question ─► embedding ─► cosine similarity ─► top-k ─► similarity threshold ───────┘
+question ─► dense cosine + lexical concept coverage ─► top-k ─► relevance threshold ┘
                                                           │ none pass → ERROR (LLM is not called)
                                                           ▼
                                      LLM (strict system prompt, JSON with quotes per citation)
@@ -47,9 +47,19 @@ question ─► embedding ─► cosine similarity ─► top-k ─► similarit
 
 ### Grounding safeguards (three gates)
 
-1. **Similarity threshold.** Chunks below `MIN_SIMILARITY` are discarded. If no chunk passes, the exact error is returned and the LLM is never called.
+1. **Relevance threshold.** Chunks below the threshold are discarded. If no chunk passes, the exact error is returned and the LLM is never called.
 2. **Strict prompt.** The LLM receives the required system instruction word for word. It must return JSON, with a verbatim quote for each citation, or the exact error.
 3. **Citation verification.** Every quote is located in the real text of the chunk it cites (whitespace and quote characters are normalised, with up to 10% tolerance for small transcription slips). Citations pointing at non-existent or non-retrieved chunks, or at quotes that are not in the chunk, are dropped. If no citation survives, the answer is withheld and the exact error is returned. The passage shown to the user is always taken from the document, never from the model.
+
+### Retrieval scoring
+
+Every question is turned into *concepts*: its content words, each with its word forms (a light stemmer maps `managed`/`manage`, `cutting`/`cut`) and a small synonym group (`study` → `education`, `degree`, `university`; `currently` → `present`). Words that only frame the question (`tell me about`, `the candidate`, `his experience`, `which company`) are *soft*: they help ranking but are never required. The lists live in `app/lexical.py`; extend `SYNONYM_GROUPS` for your domain.
+
+- **Lexical coverage** of a chunk is the IDF-weighted share of the question's required concepts it contains, from 0 to 1. Unlike TF-IDF cosine it does not shrink as chunks grow (TF-IDF scored the same CV section 0.25, 0.105 and 0.06 at chunk sizes 300, 1000 and 2000). BM25 breaks ties.
+- **TF-IDF provider** (no model, no key): the score is lexical coverage; default threshold **0.50**.
+- **Dense providers** (local bge, OpenAI): dense cosine and lexical rankings are merged with reciprocal rank fusion, and a chunk is used if its cosine clears `MIN_SIMILARITY` *or* its coverage clears `MIN_LEXICAL_COVERAGE` (0.50), so exact names that embeddings blur ("Schneider Electric") are still found.
+
+Calibration (`python -m tests.retrieval_cases` prints the per-question scores): over 26 answerable and 12 unanswerable questions on a CV and the handbook, at chunk sizes 300–5000, the chunk holding the answer scored 1.0 in 129 of 130 cases (the other is a section continued from the previous chunk), and unanswerable questions scored 0–0.65. Above 0.65 every unanswerable question is rejected at retrieval; 0.50 is used instead so a paraphrase with one unmatched word still reaches the LLM. The answer stage rejects the remaining unanswerable questions (in extractive mode, terms the document never mentions, such as "revenue" or "Texas", are reported in the reason).
 
 ### Chunking
 
@@ -81,7 +91,8 @@ See `.env.example` for every variable. The important ones:
 | `LLM_PROVIDER` | `auto` | `anthropic`, `openai` or `none`. |
 | `ANTHROPIC_MODEL` / `OPENAI_MODEL` | `claude-sonnet-5-5` / `gpt-4o-mini` | Any chat model ID your account can use. |
 | `EMBEDDING_PROVIDER` | `local` | `local`, `openai` or `tfidf`. |
-| `MIN_SIMILARITY` | per provider | Defaults: local 0.50, openai 0.30, tfidf 0.10. Raise it for stricter retrieval, lower it if valid questions are rejected. |
+| `MIN_SIMILARITY` | per provider | Defaults: local 0.50, openai 0.30 (cosine), tfidf 0.50 (lexical coverage). Raise it for stricter retrieval, lower it if valid questions are rejected. |
+| `MIN_LEXICAL_COVERAGE` | 0.50 | Dense providers only: coverage that admits a chunk whose cosine is below `MIN_SIMILARITY`. |
 | `TOP_K` | 5 | Number of chunks retrieved per question. |
 | `MAX_UPLOAD_MB` / `MAX_PAGES` | 50 / 2000 | Upload limits. |
 
@@ -102,7 +113,7 @@ Documents live in memory (the 10 most recent by default) and are cleared on rest
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q                                   # 64 tests, offline (TF-IDF + fake LLM)
+pytest -q                                   # offline (TF-IDF + fake LLM); browser tests need Chromium
 
 # Browser end-to-end flow (server must be running)
 python -m playwright install chromium
@@ -122,9 +133,11 @@ python tests/e2e_browser.py http://127.0.0.1:8000 /tmp/e2e
 
 Also covered: a 300-page PDF, randomised property tests for the chunker, the Anthropic/OpenAI request formats, and the dense-embedding path.
 
+`tests/test_retrieval_quality.py` asks a fictional CV (`tests/fixtures/cv.pdf`) about companies, experience, projects, achievements and skills, with wording that differs from the source, plus questions it cannot answer, at chunk sizes 300, 1000 and 2000. `tests/test_ask_flow.py` drives the real UI in Chromium (Ask button state, Enter / Shift+Enter, answers, citations, the error message).
+
 ## Limitations
 
 - **Scanned PDFs** are detected and rejected with a clear message. OCR is not built in; run `ocrmypdf` first. Pages without text inside an otherwise text-based PDF are skipped and listed in the UI.
-- **Extractive mode** (no API key) is conservative. It never answers without support, but it does not understand synonyms, so some answerable questions return the error. Use an LLM key for real use.
-- **Thresholds** depend on the embedding model. The defaults are reasonable starting points. Tune `MIN_SIMILARITY` on your own documents.
+- **Extractive mode** (no API key) is conservative. It never answers without support. It understands word forms and the synonym list in `app/lexical.py`, but not meaning in general, so a question worded very differently from the document can still return the error. Use an LLM key for natural-language answers.
+- **Thresholds** depend on the embedding model. The defaults were calibrated on the test documents. Run `python -m tests.retrieval_cases` and tune `MIN_SIMILARITY` / `MIN_LEXICAL_COVERAGE` on your own documents.
 - In-memory storage only, with a single process and no authentication. Put it behind your own auth before exposing it beyond localhost.

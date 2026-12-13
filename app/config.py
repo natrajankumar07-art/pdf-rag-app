@@ -46,8 +46,12 @@ INSUFFICIENT_INFO_ERROR = (
 DEFAULT_THRESHOLDS = {
     "local": 0.50,   # BAAI/bge-small-en-v1.5 via fastembed
     "openai": 0.30,  # text-embedding-3-small
-    "tfidf": 0.10,   # built-in sparse TF-IDF fallback
+    "tfidf": 0.50,   # lexical concept coverage (no model): see app/lexical.py
 }
+
+# Lexical concept coverage a chunk needs to be used even when its dense score is
+# below the dense threshold (dense providers only). Same scale as "tfidf" above.
+DEFAULT_LEXICAL_THRESHOLD = 0.50
 
 
 @dataclass
@@ -78,6 +82,7 @@ class Settings:
     # Retrieval
     top_k: int = field(default_factory=lambda: _int("TOP_K", 5))
     min_similarity: float | None = field(default_factory=lambda: _float("MIN_SIMILARITY", None))
+    min_lexical_coverage: float | None = field(default_factory=lambda: _float("MIN_LEXICAL_COVERAGE", None))
 
     # Upload limits
     max_upload_mb: int = field(default_factory=lambda: _int("MAX_UPLOAD_MB", 50))
@@ -88,6 +93,11 @@ class Settings:
         if self.min_similarity is not None:
             return self.min_similarity
         return DEFAULT_THRESHOLDS.get(provider, 0.3)
+
+    def lexical_threshold(self) -> float:
+        if self.min_lexical_coverage is not None:
+            return self.min_lexical_coverage
+        return DEFAULT_LEXICAL_THRESHOLD
 
 
 settings = Settings()

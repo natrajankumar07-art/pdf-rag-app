@@ -10,7 +10,6 @@ Playwright and are skipped when Playwright or its Chromium build is not installe
 import socket
 import threading
 import time
-from pathlib import Path
 
 import pytest
 
@@ -150,4 +149,25 @@ def test_enter_submits_and_shift_enter_adds_newline(page):
     page.keyboard.press("Enter")
     expect(page.locator(".qa").first.locator(".qa-answer")).to_contain_text("2011", timeout=20000)
     expect(q).to_have_value("")
+    assert page.errors == []
+
+
+def test_cv_company_question_in_browser(page):
+    """Extractive mode, no key: a company question returns the role with citations."""
+    expect = sync_api.expect
+    page.set_input_files("#file-input", str(FIXTURES / "cv.pdf"))
+    sync_api.expect(page.locator("#workspace")).to_be_visible(timeout=20000)
+    page.fill("#question", "Tell me about Schneider Electric")
+    page.keyboard.press("Enter")
+    card = page.locator(".qa").first
+    answer = card.locator(".qa-answer")
+    expect(answer).to_contain_text("Senior Data Engineer", timeout=20000)
+    expect(answer).to_contain_text("EcoStruxure")
+    assert card.locator(".cite").count() >= 3
+    card.locator(".cite").first.click()
+    expect(page.locator("mark.cite-mark")).to_contain_text("Schneider Electric")
+
+    page.fill("#question", "What is the candidate's expected salary?")
+    page.click("#ask-btn")
+    expect(page.locator(".qa").first.locator(".qa-error")).to_have_text(ERR, timeout=20000)
     assert page.errors == []

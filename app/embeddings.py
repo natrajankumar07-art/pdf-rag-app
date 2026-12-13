@@ -165,7 +165,7 @@ class TfidfEmbedder:
     """Sparse TF-IDF (unigrams + bigrams, sublinear tf). Re-fit per chunk set."""
 
     name = "tfidf"
-    model = "tfidf-unigram-bigram"
+    model = "lexical coverage + BM25"
     corpus_dependent = True
 
     def __init__(self) -> None:
