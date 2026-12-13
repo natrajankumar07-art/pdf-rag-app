@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DocQA · Grounded PDF Q&amp;A</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%234f46e5'/><path d='M10 8h8l5 5v11a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2z' fill='white'/></svg>" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- ============ Sidebar ============ -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 13h6M9 17h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </div>
+        <div>
+          <div class="brand-name">DocQA</div>
+          <div class="brand-sub">Grounded answers from your PDF</div>
+        </div>
+      </div>
+
+      <section class="side-section">
+        <h2 class="side-title">Document</h2>
+        <label id="dropzone" class="dropzone" tabindex="0">
+          <input id="file-input" type="file" accept="application/pdf,.pdf" hidden />
+          <svg class="dz-icon" viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <div class="dz-text"><strong>Drop a PDF here</strong> or <span class="link">browse</span></div>
+          <div class="dz-hint" id="dz-hint">PDF only · up to 50 MB</div>
+        </label>
+
+        <div id="upload-progress" class="progress hidden" aria-live="polite">
+          <div class="progress-row"><span id="progress-label">Uploading…</span><span id="progress-pct"></span></div>
+          <div class="progress-bar"><div id="progress-fill"></div></div>
+        </div>
+
+        <div id="doc-card" class="doc-card hidden">
+          <div class="doc-name" id="doc-name"></div>
+          <dl class="doc-meta">
+            <div><dt>Size</dt><dd id="doc-size"></dd></div>
+            <div><dt>Pages</dt><dd id="doc-pages"></dd></div>
+            <div><dt>Characters</dt><dd id="doc-chars"></dd></div>
+            <div><dt>Chunks</dt><dd id="doc-chunks"></dd></div>
+          </dl>
+          <div id="doc-warning" class="doc-warning hidden"></div>
+        </div>
+      </section>
+
+      <section class="side-section">
+        <h2 class="side-title">Chunking</h2>
+        <div class="control">
+          <div class="control-head">
+            <label for="size-number">Chunk size</label>
+            <span class="control-unit"><input id="size-number" type="number" min="100" max="5000" step="50" value="1000" /> chars</span>
+          </div>
+          <input id="size-range" type="range" min="100" max="5000" step="50" value="1000" aria-label="Chunk size slider" />
+          <div class="control-scale"><span>100</span><span>5,000</span></div>
+        </div>
+        <div class="control">
+          <div class="control-head">
+            <label for="overlap-number">Chunk overlap</label>
+            <span class="control-unit"><input id="overlap-number" type="number" min="0" max="1000" step="10" value="200" /> chars</span>
+          </div>
+          <input id="overlap-range" type="range" min="0" max="1000" step="10" value="200" aria-label="Chunk overlap slider" />
+          <div class="control-scale"><span>0</span><span>1,000</span></div>
+        </div>
+        <div id="chunk-error" class="field-error hidden" role="alert"></div>
+        <button id="reset-chunking" class="btn btn-ghost btn-sm" type="button">Reset to defaults</button>
+      </section>
+
+      <section class="side-section">
+        <h2 class="side-title">Status</h2>
+        <div id="status" class="status status-idle"><span class="dot"></span><span id="status-text">Waiting for a PDF</span></div>
+        <div class="engine" id="engine"></div>
+      </section>
+    </aside>
+
+    <!-- ============ Main ============ -->
+    <main class="main">
+      <div id="empty-state" class="empty">
+        <div class="empty-inner">
+          <div class="empty-badge">Strictly grounded RAG</div>
+          <h1>Ask questions about a PDF.<br/>Get answers only from the PDF.</h1>
+          <p>Upload a document, tune how it is split into chunks, and ask questions. Every answer cites the chunks and pages it came from. If the document does not contain the answer, you get an explicit error instead of a guess.</p>
+          <ol class="steps">
+            <li><span>1</span>Upload a text-based PDF</li>
+            <li><span>2</span>Inspect and tune the chunks</li>
+            <li><span>3</span>Ask and verify the citations</li>
+          </ol>
+          <button id="empty-upload" class="btn btn-primary" type="button">Choose a PDF</button>
+        </div>
+      </div>
+
+      <div id="workspace" class="workspace hidden">
+        <!-- Q&A -->
+        <section class="panel qa-panel">
+          <header class="panel-head">
+            <div>
+              <h2>Ask the document</h2>
+              <p class="panel-sub">Answers use only retrieved chunks. Click a citation to jump to its chunk.</p>
+            </div>
+          </header>
+          <form id="ask-form" class="ask-form">
+            <textarea id="question" rows="2" maxlength="2000" placeholder="e.g. What does the warranty cover?" aria-label="Question"></textarea>
+            <button id="ask-btn" class="btn btn-primary" type="submit">
+              <span class="btn-label">Ask</span>
+              <span class="spinner hidden" aria-hidden="true"></span>
+            </button>
+          </form>
+          <div class="ask-hint">Enter to send · Shift+Enter for a new line</div>
+          <div id="answers" class="answers" aria-live="polite"></div>
+        </section>
+
+        <!-- Chunks -->
+        <section class="panel chunks-panel">
+          <header class="panel-head">
+            <div>
+              <h2>Document chunks <span id="chunk-total" class="count-pill">0</span></h2>
+              <p class="panel-sub" id="chunk-sub">Generated from the current chunk settings.</p>
+            </div>
+            <div class="head-actions">
+              <button id="expand-all" class="btn btn-ghost btn-sm" type="button">Expand all</button>
+              <button id="collapse-all" class="btn btn-ghost btn-sm" type="button">Collapse all</button>
+            </div>
+          </header>
+          <div class="search">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="m20 20-3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <input id="chunk-search" type="search" placeholder="Search within chunks" aria-label="Search within chunks" />
+            <span id="search-count" class="search-count"></span>
+          </div>
+          <div id="chunk-list" class="chunk-list"></div>
+          <div id="chunk-more" class="chunk-more hidden"><button class="btn btn-ghost btn-sm" type="button">Show more</button></div>
+          <div id="chunk-overlay" class="chunk-overlay hidden"><span class="spinner"></span> Regenerating chunks…</div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="assertive"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
