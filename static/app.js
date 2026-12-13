@@ -184,6 +184,7 @@
     els.answers.innerHTML = `<div class="answers-empty">Ask your first question about <b>${escapeHtml(body.document.filename)}</b>.</div>`;
     applyChunks(body);
     renderDoc();
+    updateAskEnabled();
     els.emptyState.classList.add("hidden");
     els.workspace.classList.remove("hidden");
     setStatus("ready", `Ready · ${fmtInt(body.total)} chunks indexed`);
@@ -296,6 +297,7 @@
     els.workspace.classList.add("hidden");
     els.emptyState.classList.remove("hidden");
     els.docCard.classList.add("hidden");
+    updateAskEnabled();
     setStatus("idle", "Waiting for a PDF");
   }
 
@@ -403,8 +405,14 @@
   }
 
   // ---------- Q&A ----------
+  // The Ask button is usable only when a document is indexed, a question is typed and nothing is in flight.
+  function canAsk() {
+    return Boolean(state.doc) && !state.busy.ask && !state.busy.rechunk &&
+      els.question.value.trim().length > 0;
+  }
+
   function updateAskEnabled() {
-    els.askBtn.disabled = state.busy.ask || state.busy.rechunk || !state.doc;
+    els.askBtn.disabled = !canAsk();
     els.askBtn.querySelector(".spinner").classList.toggle("hidden", !state.busy.ask);
     els.askBtn.querySelector(".btn-label").textContent = state.busy.ask ? "Asking" : "Ask";
   }
@@ -555,9 +563,12 @@
       e.preventDefault();
       const q = els.question.value.trim();
       if (!q) { toast("Type a question first.", "warn"); els.question.focus(); return; }
+      if (!canAsk()) return; // busy or no document: keep the typed question
       els.question.value = "";
       ask(q);
+      updateAskEnabled();
     });
+    els.question.addEventListener("input", updateAskEnabled);
     els.question.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); els.askForm.requestSubmit(); }
     });

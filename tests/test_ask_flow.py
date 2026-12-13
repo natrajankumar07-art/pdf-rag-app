@@ -1,0 +1,153 @@
+"""Regression tests for the question-answering flow (Ask button stayed disabled after upload).
+
+Root cause: after a successful upload the frontend set `state.doc` but never re-evaluated the
+Ask button, so it stayed disabled until something else (only a re-chunk) refreshed it.
+
+The API tests always run. The browser tests drive the real UI against a live server with
+Playwright and are skipped when Playwright or its Chromium build is not installed
+(`python -m playwright install chromium`).
+"""
+import socket
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from app.config import Settings
+from app.llm import make_llm
+from app.main import app
+from tests.conftest import FIXTURES
+
+ERR = "ERROR: The uploaded document does not contain sufficient information to answer this question."
+
+
+# ---------- API: extractive mode needs no key --------------------------------------------------
+def test_no_api_key_means_extractive_mode(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_PROVIDER", "auto")
+    assert make_llm(Settings()) is None
+
+
+def test_extractive_ask_end_to_end_without_key(client, handbook):
+    cfg = client.get("/api/config").json()
+    assert cfg["mode"] == "extractive" and cfg["llm"] is None
+    doc_id = handbook["document"]["id"]
+
+    res = client.post(f"/api/documents/{doc_id}/ask", json={"question": "When was Northwind Solar founded?"})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["status"] == "answered" and body["mode"] == "extractive"
+    assert "2011" in body["answer"]
+    assert body["citations"] and all(c["pages"] for c in body["citations"])
+
+    res = client.post(f"/api/documents/{doc_id}/ask", json={"question": "What is the capital of France?"}).json()
+    assert res["status"] == "insufficient" and res["answer"] == ERR and res["citations"] == []
+
+
+def test_ask_unknown_document_is_404(client):
+    r = client.post("/api/documents/does-not-exist/ask", json={"question": "anything?"})
+    assert r.status_code == 404
+
+
+# ---------- Browser: the real UI ---------------------------------------------------------------
+sync_api = pytest.importorskip("playwright.sync_api")
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture(scope="module")
+def server_url():
+    import uvicorn
+
+    port = _free_port()
+    app.state.llm = None  # extractive mode: no API key involved
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 15
+    while not server.started:
+        if time.time() > deadline:
+            pytest.fail("test server did not start")
+        time.sleep(0.05)
+    app.state.llm = None
+    yield f"http://127.0.0.1:{port}"
+    server.should_exit = True
+    thread.join(timeout=10)
+
+
+@pytest.fixture()
+def page(server_url):
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as e:  # Chromium not installed
+            pytest.skip(f"Chromium unavailable: {e}")
+        pg = browser.new_page(viewport={"width": 1440, "height": 900})
+        pg.errors = []
+        pg.on("pageerror", lambda e: pg.errors.append(str(e)))
+        pg.on("console", lambda m: m.type == "error" and pg.errors.append(m.text))
+        pg.goto(server_url)
+        sync_api.expect(pg.locator("#engine")).to_contain_text("Extractive mode")
+        yield pg
+        browser.close()
+
+
+def _upload(pg):
+    pg.set_input_files("#file-input", str(FIXTURES / "handbook.pdf"))
+    sync_api.expect(pg.locator("#workspace")).to_be_visible(timeout=20000)
+    assert pg.locator(".chunk").count() >= 3  # chunks generated and displayed
+
+
+def test_ask_button_enables_after_upload_without_rechunk(page):
+    expect = sync_api.expect
+    ask = page.locator("#ask-btn")
+    _upload(page)
+    expect(ask).to_be_disabled()            # empty question
+    page.fill("#question", "   ")
+    expect(ask).to_be_disabled()            # whitespace only
+    page.fill("#question", "When was Northwind Solar founded?")
+    expect(ask).to_be_enabled()             # the bug: this stayed disabled
+    page.fill("#question", "")
+    expect(ask).to_be_disabled()
+    assert page.errors == []
+
+
+def test_click_ask_shows_grounded_answer_and_citations(page):
+    expect = sync_api.expect
+    _upload(page)
+    page.fill("#question", "How many days do customers have to cancel for a full refund?")
+    page.click("#ask-btn")
+    card = page.locator(".qa").first
+    expect(card.locator(".qa-answer")).to_contain_text("45 days", timeout=20000)
+    expect(card.locator(".cite").first).to_contain_text("p. 4")
+    expect(card.locator(".qa-foot")).to_contain_text("extractive")
+    expect(page.locator("#question")).to_have_value("")
+    expect(page.locator("#ask-btn")).to_be_disabled()  # cleared input -> disabled again
+
+    page.fill("#question", "What is the capital of France?")
+    page.click("#ask-btn")
+    expect(page.locator(".qa").first.locator(".qa-error")).to_have_text(ERR, timeout=20000)
+    assert page.errors == []
+
+
+def test_enter_submits_and_shift_enter_adds_newline(page):
+    expect = sync_api.expect
+    _upload(page)
+    q = page.locator("#question")
+    q.click()
+    page.keyboard.type("When was Northwind")
+    page.keyboard.press("Shift+Enter")
+    page.keyboard.type("Solar founded?")
+    expect(q).to_have_value("When was Northwind\nSolar founded?")
+    assert page.locator(".qa").count() == 0  # Shift+Enter did not submit
+
+    page.keyboard.press("Enter")
+    expect(page.locator(".qa").first.locator(".qa-answer")).to_contain_text("2011", timeout=20000)
+    expect(q).to_have_value("")
+    assert page.errors == []
